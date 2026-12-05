@@ -28,11 +28,11 @@
     "test": "NODE_OPTIONS=--experimental-vm-modules jest --config jest.config.cjs"
   },
   "dependencies": {
-    "@_linked/core": "^2.17.0",
-    "@_linked/server-utils": "^1.1.0"
+    "@_linked/core": "^3.0.0",
+    "@_linked/server-utils": "^2.0.0"
   },
   "devDependencies": {
-    "@_linked/cli": "^1.11.1",
+    "@_linked/cli": "2.0.1",
     "@changesets/changelog-github": "^1.0.0",
     "@changesets/cli": "^3.0.0",
     "@types/jest": "^29.5.14",
@@ -49,5 +49,11 @@
   ],
   "publishConfig": {
     "access": "public"
+  },
+  "linkedOntologies": {
+    "cnacl": {
+      "namespace": "https://data.create.now/access#",
+      "generated": false
+    }
   }
 }
