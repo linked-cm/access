@@ -13,6 +13,10 @@ import { Shape } from '@_linked/core/shapes/Shape';
 import { Server } from '@_linked/server-utils/utils/Server';
 import { literalProperty, objectProperty } from '@_linked/core/shapes/SHACL';
 import { cnacl } from '../ontologies/cnacl.js';
+// Registers the cnacl ontology wherever these shapes load: the storage entry,
+// shapes/index, and deep imports such as repository/linkedPolicyRepository
+// (under core 2, importing cnacl.ts registered it).
+import '../ontologies/index.js';
 import { linkedShape } from '../package.js';
 
 @linkedShape
