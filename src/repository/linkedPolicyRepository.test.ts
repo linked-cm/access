@@ -25,16 +25,16 @@ const grant: AccessGrant = {
   policyVersion: 1,
 };
 
-/** Minimal IDataset stand-in: the repository only ever reaches selectQuery here. */
+/**
+ * Minimal IDataset stand-in: the repository only ever sends selects here, which
+ * core 3 delivers through `readQuery` (it replaced `selectQuery` / `askQuery`).
+ */
 const dataset = (rows: unknown, version = '3'): any => ({
-  async selectQuery(query: any) {
+  async readQuery(query: any) {
     if (typeof rows === 'function') return (rows as () => unknown)();
     const shape = String(query?.shape?.id ?? query?.shape ?? '');
     if (shape.includes('PolicyRegistry')) return [{ id: 'registry', version }];
     return rows;
-  },
-  async askQuery() {
-    return false;
   },
 });
 
