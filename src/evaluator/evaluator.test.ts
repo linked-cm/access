@@ -1,6 +1,6 @@
 /** The T8 evaluator matrix — every case plan-029 names, deterministic. */
 import { describe, expect, it } from '@jest/globals';
-import type { AccessGrant, AccessRequest, PermissionContext } from '../contracts/access.js';
+import { type AccessGrant, type AccessRequest, type PermissionContext, serializeGrant } from '../contracts/access.js';
 import { AccessEvaluator } from './evaluator.js';
 import { InMemoryPolicyRepository } from './policyRepository.js';
 
@@ -21,15 +21,15 @@ const request = (overrides: Partial<AccessRequest> = {}): AccessRequest => ({
 });
 const grant = (overrides: Partial<AccessGrant>): AccessGrant => ({
   id: `urn:grant:${Math.abs(JSON.stringify(overrides).split('').reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7))}`,
-  effect: 'permit', assignee: actor, actions: ['documents.read'],
+  effect: 'permit', assignee: actor, assigneeKind: 'person', actions: ['documents.read'],
   target: { kind: 'project', projectId: PROJECT }, conditions: [],
   provenance: { grantedBy: 'urn:owner', grantedAt: '2026-08-01T00:00:00.000Z' }, policyVersion: 1,
   ...overrides,
 });
 
+/** The grants as stored (restored without write checks): evaluation must hold up to any store. */
 function harness(grants: AccessGrant[], resolvers = {}) {
-  const repository = new InMemoryPolicyRepository();
-  for (const entry of grants) repository.put(entry);
+  const repository = InMemoryPolicyRepository.fromSnapshot({ policyVersion: 0, grants: grants.map(serializeGrant) });
   return new AccessEvaluator(repository, resolvers, () => NOW);
 }
 
@@ -108,7 +108,8 @@ describe('AccessEvaluator', () => {
     const tooDeep = grant({ id: 'urn:d4', validity: { until: '2026-09-01T00:00:00.000Z' }, derivedFrom: { grantId: parent.id, depth: 2 } });
     const within = grant({ id: 'urn:d5', validity: { until: '2026-08-30T00:00:00.000Z' }, derivedFrom: { grantId: parent.id, depth: 1 } });
     for (const [derived, expected] of [[widerAction, false], [widerScope, false], [longerLife, false], [tooDeep, false], [within, true]] as const) {
-      const evaluator = harness([parent, derived]);
+      // Re-granted by the parent's holder (the actor), who may derive from it.
+      const evaluator = harness([parent, { ...derived, provenance: { ...derived.provenance, grantedBy: actor } }]);
       const decision = await evaluator.evaluate({ ...request(), context: context({ memberships: [] }), action: 'documents.read', target: derived.target });
       const contributed = decision.matchedGrantIds.includes(derived.id);
       expect(contributed).toBe(expected);

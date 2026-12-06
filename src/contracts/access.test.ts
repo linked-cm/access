@@ -117,3 +117,18 @@ describe('provenance and policy version', () => {
     expect(() => assertAccessGrant({ ...base(), policyVersion: -1 })).toThrow(/policyVersion/);
   });
 });
+
+describe('revocation', () => {
+  const revocation = { revokedBy: 'https://webid.email/id/owner', revokedAt: '2026-08-20T00:00:00.000Z' };
+
+  it('round-trips with and without includeDelegated', () => {
+    for (const grant of [{ ...base(), revocation }, { ...base(), revocation: { ...revocation, includeDelegated: true } }]) {
+      expect(deserializeGrant(serializeGrant(grant))).toEqual(grant);
+    }
+  });
+
+  it('rejects an includeDelegated that is not a boolean', () => {
+    const grant = { ...base(), revocation: { ...revocation, includeDelegated: 'yes' as never } };
+    expect(() => assertAccessGrant(grant)).toThrow(/includeDelegated/);
+  });
+});

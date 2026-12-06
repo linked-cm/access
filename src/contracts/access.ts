@@ -80,6 +80,10 @@ export type AccessSelector =
   | { kind: 'class'; projectId: string; classIri: string }
   | { kind: 'instance'; projectId: string; instanceIri: string }
   | { kind: 'property'; projectId: string; classIri: string; propertyIri: string };
+// Roles and posts are targeted as instances: `{kind: 'instance', projectId: <the app's project>,
+// instanceIri: <the per-organization role or post IRI>}` (for example, who may assign it:
+// `grants.manage` on that instance). Never target a role node shared across organizations: a grant
+// on it would reach every organization that uses it.
 
 const SELECTOR_KINDS = ['workspace', 'project', 'capability', 'class', 'instance', 'property'] as const;
 
@@ -103,11 +107,69 @@ export interface AccessValidity {
   until?: string;
 }
 
+/**
+ * Delegation: may whoever holds this grant re-grant it? A grant derived from it (`derivedFrom`)
+ * is checked against this grant's RECORD along the whole chain, when it is written and at every
+ * evaluation: its actions within `attenuation.actions`, its target within this target, its depth
+ * within the smallest `maxDepth` above, its `until` no later than this `until` (bounded when it is
+ * created; it is not voided later when this grant ends), granted while this grant was in force,
+ * and by whoever held this grant then (see `AssigneeKind`).
+ */
 export interface AccessDelegation {
-  /** May the assignee re-grant? Attenuation bounds are REQUIRED when true. */
+  /** May the holder re-grant? Attenuation bounds are REQUIRED when true. */
   delegable: boolean;
   /** The most a re-grant may carry — never more than the parent grant. */
   attenuation?: { actions: ActionName[]; maxDepth: number };
+}
+
+// ── Holders (who holds a grant, and who may derive from it) ──────────────────
+
+/**
+ * What a grant's `assignee` IRI is, which decides who HOLDS the grant — and so who may derive a
+ * grant from it (`provenance.grantedBy` must be a holder at the child's `grantedAt`):
+ *
+ * - `person` — a WebID; the holder is that person.
+ * - `membership` — an org:Membership; the holder is its member while it is in force.
+ * - `role` — an org:Role of one organization; the holders are the members of memberships in that role.
+ * - `post` — an org:Post; the holder is whoever holds the post.
+ * - `group` — an organization, team or unit; the holders are its members.
+ *
+ * For every kind but `person`, the app answers holding records (`Holding`) of that kind naming that
+ * IRI. Required on every new grant, and fixed once written. Grants written before it existed have
+ * none: a grant derived from one counts if `grantedBy` IS the assignee, or through a record naming
+ * exactly that IRI, and the decision marks it `legacy`.
+ *
+ * The package cannot tell a WebID from any other IRI, so a host MUST set `provenance.grantedBy` from
+ * the authenticated actor, never from client input.
+ */
+export type AssigneeKind = 'person' | 'membership' | 'role' | 'post' | 'group';
+export const ASSIGNEE_KINDS: readonly AssigneeKind[] = ['person', 'membership', 'role', 'post', 'group'];
+
+/**
+ * "This person held that membership or post, from … until …", as the APP records it (memberships
+ * and posts live in the app's own graph, e.g. W3C ORG). The package never stores these: a host
+ * supplies them through a holding resolver, and they are trusted as the app's word — the package
+ * checks their dates and revocation, not who issued them.
+ */
+export interface Holding {
+  /** The person (WebID). */
+  holder: string;
+  /** What is held, as a grant's `assigneeKind` names it. */
+  kind: Exclude<AssigneeKind, 'person'>;
+  /** The membership, role, post or group IRI that is held — what a grant's `assignee` would be. */
+  held: string;
+  /** The organization, team or unit the membership or post is in. */
+  organization?: string;
+  /** A membership's org:Role. */
+  role?: string;
+  /** When it is held: from (inclusive) until (exclusive, open when absent). */
+  interval: { from: string; until?: string };
+  issuedBy: string;
+  issuedAt: string;
+  /** The holder assigned it to themselves. Counted, and reported on the decision. */
+  selfAssigned: boolean;
+  /** Ended early; the record stays. */
+  revocation?: { revokedBy: string; revokedAt: string };
 }
 
 // ── Grants ───────────────────────────────────────────────────────────────────
@@ -125,6 +187,20 @@ export interface AccessProvenance {
    * always win over this.
    */
   assigneeLabel?: string;
+  /**
+   * Who last changed the grant, and when (an ISO instant with `Z` or an offset). Set by the host from
+   * the authenticated actor on every write that changes an existing grant; `grantedBy`/`grantedAt`
+   * keep saying who created it.
+   */
+  revisedBy?: string;
+  revisedAt?: string;
+}
+
+export interface AccessRevocation {
+  revokedBy: string;
+  revokedAt: string;
+  /** Also void every grant derived from this one, transitively. Default: they stand on their own. */
+  includeDelegated?: boolean;
 }
 
 export interface AccessGrant {
@@ -137,20 +213,40 @@ export interface AccessGrant {
   conditions: AccessCondition[];
   validity?: AccessValidity;
   delegation?: AccessDelegation;
+  /** What `assignee` is (see `AssigneeKind`). Required when a grant is first written. */
+  assigneeKind?: AssigneeKind;
   provenance: AccessProvenance;
   /**
    * Present on RE-GRANTED (delegated) grants: the parent grant and this grant's
-   * depth in the delegation chain (parent depth + 1). The evaluator enforces the
-   * parent's attenuation bounds at EVALUATION time, so a stored-but-overbroad
-   * delegation still never grants anything.
+   * depth in the delegation chain — exactly the parent's depth + 1 (a root has
+   * no `derivedFrom` and depth 0). Set once: it never changes after the grant
+   * is created. The evaluator enforces every ancestor's record at EVALUATION
+   * time (effect, attenuation, the smallest `maxDepth` above, conditions,
+   * `provenance.grantedAt` falling while the parent was in force, and
+   * `provenance.grantedBy` holding the parent then), so a stored-but-overbroad
+   * delegation still never grants anything. A derived grant stands on its own:
+   * when its parent ends later, it keeps working (see `revocation`). After it is
+   * created it may only NARROW (fewer actions, a narrower target, a shorter
+   * window, more conditions, less delegation), whether or not its ancestors
+   * have ended. A derived grant that was already delegable when its parent
+   * ended keeps its own delegation right, within its own record, and can
+   * still grant onward.
    */
   derivedFrom?: { grantId: string; depth: number };
   /**
    * T9c: revocation is an EVENT, not a hard delete — the grant stays in the
-   * store (history keeps actor + time) but never evaluates again. Revoking a
-   * delegation parent kills the chain the same way expiry does.
+   * store (history keeps actor + time) but never evaluates again.
+   *
+   * Final: a revoked grant is never written again (re-grant under a new id).
+   * Grants derived from it BEFORE the revocation are NOT voided by default:
+   * they stand on their own, still bounded by this grant's record (a manager
+   * leaving a position does not strip what they gave people whose own position
+   * did not change). An ended grant mints nothing new: a grant derived after
+   * the revocation (or after `validity.until`) never holds.
+   * `includeDelegated: true` voids every grant derived from this one, at any
+   * depth — for compromise or misuse.
    */
-  revocation?: { revokedBy: string; revokedAt: string };
+  revocation?: AccessRevocation;
   /** Monotonic per policy dataset; part of every cache key and decision. */
   policyVersion: number;
 }
@@ -182,8 +278,36 @@ export interface AccessDecision {
   matchedGrantIds: string[];
   /** Resolver conditions that could not be evaluated (kept, never guessed). */
   unresolvedConditions: Array<{ grantId: string; resolver: string }>;
+  /**
+   * Every DERIVED grant that matched the request before its delegation was checked: whether its
+   * chain held, why not, and whether it rests on a self-assigned holding (apps may apply stricter
+   * rules to those). Decision records are server-side: they name grants, holders and why access
+   * failed, so do not return them to clients unfiltered.
+   */
+  delegations?: DelegationOutcome[];
   policyVersion: number;
   decidedAt: string;
+}
+
+/** Why a delegation chain did not hold. */
+export type DelegationFailure =
+  /** The chain's records: a missing or ended parent, effect, bounds, depth, a cascading revocation. */
+  | 'chain'
+  /** Nobody who held the parent at `grantedAt` derived it (`grantedBy` is not a holder). */
+  | 'not-holder'
+  /** The parent is held through memberships or posts, and no holding resolver is registered. */
+  | 'no-holding-resolver'
+  /** The holding resolver failed. */
+  | 'holding-resolver-failed';
+
+export interface DelegationOutcome {
+  grantId: string;
+  holds: boolean;
+  reason?: DelegationFailure;
+  /** Some link of the chain rests on a holding its holder assigned to themselves. */
+  selfAssigned: boolean;
+  /** Some link of the chain rests on a parent written before `assigneeKind` (checked more loosely). */
+  legacy?: boolean;
 }
 
 export interface AuthorizationEvaluationService {
@@ -252,9 +376,15 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
     else if (condition.kind === 'resolver') { if (!['boundary', 'vc', 'chain'].includes(condition.resolver)) throw new AccessContractError(`grant.conditions[${index}]: unknown resolver`); }
     else throw new AccessContractError(`grant.conditions[${index}]: unknown condition kind`);
   }
+  if (grant.assigneeKind !== undefined && !ASSIGNEE_KINDS.includes(grant.assigneeKind)) {
+    throw new AccessContractError(`grant.assigneeKind must be one of ${ASSIGNEE_KINDS.join(', ')}`);
+  }
   if (grant.revocation) {
     if (!grant.revocation.revokedBy || Number.isNaN(Date.parse(grant.revocation.revokedAt))) {
       throw new AccessContractError('grant.revocation requires revokedBy and an ISO revokedAt');
+    }
+    if (grant.revocation.includeDelegated !== undefined && typeof grant.revocation.includeDelegated !== 'boolean') {
+      throw new AccessContractError('grant.revocation.includeDelegated must be a boolean');
     }
   }
   if (grant.validity) {
