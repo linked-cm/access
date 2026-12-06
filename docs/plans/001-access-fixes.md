@@ -128,3 +128,32 @@ Self-review after Phase 2 found no medium-or-higher gap left in scope. The low a
 (version counter race, hard-delete check/delete as two steps, `maxDepth` per link, unattributed
 widening, views ignoring validity windows, management by position) are in
 `docs/backlog/002-access-fixes-follow-ups.md`. Report: `docs/reports/002-access-fixes.md`.
+
+## Iteration 1 — security review findings
+
+An independent security review of the first fix found:
+- high: minting from an ended parent; parent conditions and effect not inherited; depth not exact and
+  `maxDepth` raisable;
+- medium: a revocation could be undone, and the cost was quadratic;
+- low: hard delete in two steps; expired children counted as live; put and the version bump separate;
+  tests too weak.
+
+All were fixed test-first, except where the store API cannot express them. Those are recorded in
+report 002 and backlog 002:
+- the parent-holder check needs an owner decision (there is no membership→person resolution);
+- on SPARQL, put plus the version bump, and the hard-delete check plus the delete, are still two
+  requests.
+
+Decisions:
+- **I1 · One chain checker.** `delegationVerdict` (pure) and `DelegationChecker` (per-call memo) carry
+  the whole rule: effect, attenuation, target, `until`/`from`, granted-while-in-force, exact depth,
+  smallest `maxDepth`, `MAX_DELEGATION_DEPTH`, inherited conditions.
+- **I2 · Write rules in one place.** `grantWriteRefusal` is used by both repositories, with the
+  repository's clock: a revocation is final, `derivedFrom` is immutable, and a new derived grant needs
+  a parent in force and a chain that holds.
+- **I3 · Conditional writes.** A transaction where the store declares `'transactions'`. Otherwise a
+  compare-and-set update on the payload, then a read-back and retry. No new stored property or record
+  type.
+- **I4 · Template re-issue.** `<id>:rN` generations, so a revoked grant is never overwritten and
+  re-application stays deterministic.
+- **I5 · `revoke()` returns a boolean** and reads only ancestors and descendants.

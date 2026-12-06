@@ -1,192 +1,191 @@
 ---
-summary: "@linked.cm/access 0.2.0 → 0.3.0: delegated grants stand on their own unless the parent is revoked with includeDelegated (then the whole chain is void), hard delete refuses to orphan, and LinkedPolicyRepository.put() is one upsert that keeps links to the grant."
+summary: "@linked.cm/access 0.2.0 → 0.3.0: delegated grants stand on their own but an ended grant mints nothing, the whole chain binds (effect, bounds, conditions, exact depth, smallest maxDepth), includeDelegated voids the chain, a revocation is final, and LinkedPolicyRepository writes are one conditional update that keeps links."
 packages: ["@linked.cm/access"]
 ---
 
-# 002 · Delegation and put() fixes
+# 002 · Delegation, revocation and write fixes
 
 ## PR
 
 ### Summary
 
-Fixes three bugs that an independent review of the core 3 change found. Release: **minor (0.3.0)**,
-because the default authorization behaviour for delegated grants changes and the public types grow.
+Fixes three bugs that an independent review of the core 3 change found, then the findings of an
+independent security review of the first fix. Release: **minor (0.3.0)**. The authorization rules
+for delegated grants change, the write rules tighten, and `WritablePolicyRepository` gains a
+required method.
 
-1. **Delegation and revocation.** The evaluator checked only a derived grant's direct parent, and
-   voided the child whenever that parent was revoked or had expired. So if a manager B lost their
-   position (and their grant), the grants B had given to C were stripped, though C's own position had
-   not changed. Revoking a grant two levels up left the grandchild in force. The owner set the rule:
-   - **Default: a derived grant stands on its own.** A parent that ends (revoked, expired, its holder
-     left the position) no longer voids what it gave. Its record still bounds every derived grant.
-   - **Opt-in cascade.** A revocation with `includeDelegated: true` voids every grant below it at any
-     depth, for compromise or misuse.
-   - **Hard delete never orphans.** `revoke()` refuses to delete a record that live derived grants depend on.
-2. **`put()` stripped derivation links.** `LinkedPolicyRepository.put()` deleted the grant and created
-   it again. A typed delete also removes every link that points at the node, so re-putting a parent
-   (an edit, a template re-apply, or `revokeGrantAsEvent`, which is a put) removed the
-   `cnacl:derivedFromGrant` edge from every grant derived from it.
-3. **`put()` was not atomic.** The delete and the create were two requests. A failure between them
-   left the grant missing, a reader between them saw no grant, and concurrent puts on a SPARQL store
-   left several payloads on one grant. The policy registry bump had the same two-step shape.
+**Delegation (owner's rule).** A derived grant stands on its own: when its parent ends (revoked,
+expired, the holder left the position), the grants it gave **before** that keep working. An ended
+grant never mints new ones. The parent's record still binds every grant below it, along the whole
+chain:
+- effect: only a `permit` can be a parent;
+- attenuation actions, target containment and `until`;
+- conditions: every ancestor's conditions apply to the child's request;
+- depth: exactly the parent's + 1, and no deeper than the smallest `maxDepth` above.
 
-Namespace, term IRIs, shape IRIs and package identity are unchanged. No stored data is migrated:
-grants written by 0.2.x read as before.
+A revocation with `includeDelegated: true` voids everything below it, for compromise or misuse.
+
+**A revocation is final.** `put()` refuses to overwrite a revoked grant or change `derivedFrom`, and
+refuses a new derived grant whose parent is not in force by the repository's clock. A revocation is
+recorded in one conditional write that a concurrent put cannot undo. A hard delete refuses to orphan
+live derived grants.
+
+**Writes keep links and are atomic.** `LinkedPolicyRepository.put()` used to delete the grant and
+create it again. That stripped the `derivedFromGrant` edge of every grant derived from it, and left a
+window with the grant missing or, under concurrency, doubled. Every write is now one update that only
+lands if the grant is still what was read: a transaction where the store has them, otherwise one
+`DELETE … INSERT … WHERE` pinned to the payload that was read.
+
+Namespace, term IRIs, shape IRIs and package identity are unchanged. No stored data is migrated.
 
 ### Changes
 
-- `src/evaluator/evaluator.ts`: new exported `delegationHolds(repository, grant, at)` replaces the
-  private one-level `attenuationHolds`. It walks from the grant to its root and checks every link
-  against the parent's record:
-  - parent present, delegable, with attenuation bounds;
-  - depth ≤ `maxDepth`, actions ⊆ attenuation actions;
-  - parent target contains the child target;
-  - child `until` ≤ parent `until`, and not in force before the parent's `from`.
-
-  It fails if any ancestor's revocation has `includeDelegated`. The walk is bounded by the grant's
-  stated depth and a visited set: a cycle, a self-reference or an understated depth voids the grant.
-  A parent's own revocation without the flag, or the end of its window, no longer voids the child.
-- `src/contracts/access.ts`: new `AccessRevocation` type, `{ revokedBy, revokedAt, includeDelegated?: boolean }`.
-  It is validated as a boolean when present, and the doc comment states the rule.
-- `src/templates/grantTemplates.ts`: `revokeGrantAsEvent` takes an `AccessRevocation` and records
-  `includeDelegated` only when it is true. Revoking an already revoked grant with the flag widens the
-  revocation and keeps its original who/when. Any other repeat changes nothing (as before).
-- `src/evaluator/policyRepository.ts`: new `DelegatedGrantsError` (carries `grantId` and the dependent
-  `grantIds`) and `liveDelegatedGrantIds(grantId, grants)`. A live grant is one below the deleted
-  grant, at any depth, that is not revoked and not below an `includeDelegated` revocation. It is
-  cycle-safe and finds children from payloads. `InMemoryPolicyRepository.revoke` throws instead of
-  deleting a grant that live grants depend on.
-- `src/repository/linkedPolicyRepository.ts`:
-  - `put()` is one `AccessGrantEntity.upsert(values).for(id)`. It names every optional property, so
-    `undefined` clears a value the new grant no longer has.
-  - `bumpVersion()` is one upsert.
-  - `revoke()` makes the same refusal check as the in-memory repository.
-- `src/queries/effectiveAccess.ts`: `effectiveAccessForActor` and `subjectsForTarget` also drop grants
-  whose delegation chain does not hold, so the views agree with enforcement.
-- `src/management.ts`, `src/shapes/AccessGrantEntity.ts`, `src/shapes/AccessManagementProvider.ts`:
-  the `revokeGrant` input takes an optional `includeDelegated`, so hosts can pass it on.
-- Tests (new): `src/evaluator/delegationChain.test.ts` (21), `src/repository/linkedPolicyRepository.put.test.ts`
-  (9). Two contract tests are added to `src/contracts/access.test.ts`.
-- `package.json`: a `typecheck` script (`tsc` over the build config and the test config).
-- `docs/plans/001-access-fixes.md`, `docs/backlog/002-access-fixes-follow-ups.md`, a changeset
-  (`minor`) written as a consumer note.
+- **`src/evaluator/evaluator.ts`**:
+  - `delegationVerdict` (pure) and `DelegationChecker` (per call: each grant read once, each link's
+    verdict memoized) replace the one-level parent check.
+  - A link holds only if:
+    - the parent is a delegable `permit`, not revoked with `includeDelegated`;
+    - the child's actions, target and `until` sit inside the parent's;
+    - the child is not in force before the parent's `from`;
+    - the child's `provenance.grantedAt` is not before the parent's `from` and is before its `until`
+      and its `revokedAt`;
+    - `depth` is the parent's + 1;
+    - `depth` is ≤ the smallest `maxDepth` above, and ≤ `MAX_DELEGATION_DEPTH` (256).
+  - The depth is checked before walking further up, so every walk ends and a cycle never holds.
+  - `evaluate()` also checks every ancestor's conditions against the request. An unresolved one is
+    recorded under the child's id.
+- **`src/evaluator/policyRepository.ts`**:
+  - `GrantWriteError` (`revoked`, `derivation-changed`, `delegation-invalid`, `conflict`) and
+    `grantWriteRefusal`, the shared write rules.
+  - `revocationAfter`, `isLiveDelegation`; `liveDelegatedGrantIds` takes `now` (expired grants are not
+    live).
+  - `PolicyRepositoryOptions { clock }`.
+  - `WritablePolicyRepository` gains `revokeAsEvent(grantId, revocation)`, and `revoke()` answers a
+    boolean.
+  - `InMemoryPolicyRepository` applies the write rules in `put()`. `fromSnapshot` restores without them.
+- **`src/repository/linkedPolicyRepository.ts`**:
+  - `writeGrant()` reads, decides and writes only if unchanged, retrying a lost write up to 8 times,
+    then `GrantWriteError('conflict')`.
+  - Transactional store: the read, write and version bump are one transaction.
+  - SPARQL store: an existing grant is one `update().where(id = … && payload = <read>)`, then a
+    read-back. A new grant is one upsert.
+  - `revokeAsEvent()` writes only the payload.
+  - `revoke()` reads only ancestors and descendants (through `derivedFromGrant`), and on a
+    transactional store checks and deletes in one transaction.
+- **`src/templates/grantTemplates.ts`**: `revokeGrantAsEvent` calls `repository.revokeAsEvent`.
+  Re-applying a template after a revocation writes the next generation id (`<id>:r2`, …).
+- **`src/queries/effectiveAccess.ts`**: the views use one `DelegationChecker` per call.
+- **`src/contracts/access.ts`**: `AccessRevocation` (`includeDelegated?`, validated as a boolean), and
+  doc comments for `derivedFrom` and `revocation`.
+- **`src/management.ts`, `src/shapes/*`**: the `revokeGrant` input takes `includeDelegated?`.
+- **Tests:**
+  - `src/evaluator/delegationChain.test.ts` (34);
+  - `src/repository/linkedPolicyRepository.put.test.ts` (17, including a SPARQL store that returns
+    rows);
+  - `src/repository/fuseki.integration.test.ts` (4, skipped unless `ACCESS_TEST_FUSEKI_URL` is set);
+  - new cases in `src/contracts/access.test.ts` and `src/templates/grantTemplates.test.ts`;
+  - `src/evaluator/evaluator.test.ts` seeds its stored grants with `fromSnapshot`.
+- `package.json`: a `typecheck` script. Changeset (`minor`) with consumer notes, plan 001, backlog 002.
 
 **Consumer-visible changes.**
-- A derived grant whose parent was revoked without `includeDelegated`, or has expired, now keeps
-  evaluating, bounded by the parent's record. (A child may not outlive its parent's `until`, so an
-  expiring parent still ends its children, by their own window.)
-- A derived grant now also fails when a link above its direct parent is broken, and when its stated
-  depth is lower than its chain is long. A derived grant with `depth: 0` is now void: the contract
-  says depth is the parent's depth + 1.
-- `revoke()` can throw `DelegatedGrantsError`.
-- The explainability views drop grants with a broken chain.
-- New exports: `delegationHolds`, `liveDelegatedGrantIds`, `DelegatedGrantsError`, `AccessRevocation`.
-
-**Why minor.** The default delegation behaviour changes and the public types grow. Under 0.x a caret
-range does not cross a minor, so consumers on `^0.2.0` take the new default only when they choose to.
+- Derived grants whose parent ended keep working if they were granted before it ended. Grants granted
+  after the end, below a prohibit, with an inconsistent depth, or deeper than an ancestor's `maxDepth`
+  are now void, as are grants that fail an ancestor's condition.
+- `put()` can throw `GrantWriteError`.
+- `revoke()` returns a boolean and can throw `DelegatedGrantsError`.
+- Third-party `WritablePolicyRepository` implementations must add `revokeAsEvent`.
+- SPARQL fixtures must handle `DELETE … INSERT … WHERE` with a `FILTER`.
+- Template grants re-issued after a revocation get `:rN` ids.
 
 ### Verification
 
-Each fix was test-first: the tests were written, run and seen failing on the old code, then the fix
-went in. Failing runs, excerpted:
+Each fix was test-first. New tests were written against the code before the fix, with only type stubs
+added so they compile; 21 of 113 failed. Excerpts:
 
 ```
-put() tests, before the fix                        Tests: 7 failed, 2 passed, 9 total
-  ✕ re-putting a parent keeps the derivedFromGrant edge of the grants derived from it
-      - Array [ "urn:grant:put:child" ]   + Array []
-  ✕ revoking the parent as an event (a put) keeps the edge
-  ✕ a store failure during put leaves the previous grant, whole       Expected length: 1  Received length: 0
-  ✕ the store never holds the grant missing or doubled while put runs  Expected length: 1  Received length: 0
-  ✕ concurrent puts of one grant leave exactly one consistent grant, with no gap on the way
-  ✕ writes the grant in one update that never touches links pointing at it   Expected length: 1  Received length: 2
-  ✕ bumps the policy version in one update                                   Expected length: 1  Received length: 2
-  (guards that already held: the grant's own round trip, clearing a dropped field)
-
-delegation tests, before the fix (types added, no behaviour)   Tests: 16 failed, 5 passed, 21 total
-  ✕ B revoked without includeDelegated: C and D keep access    -  "c": true,  +  "c": false,
-  ✕ on B: C and D are void, A is unaffected                    -  "d": false, +  "d": true,
-  ✕ a link that breaks its parent's bounds voids every level below it   -  "d": false, +  "d": true,
-  ✕ in memory: deleting B while C and D depend on it is refused and changes nothing
-      Expected constructor: DelegatedGrantsError   Received value: undefined
-  ✕ a cycle has no root: it permits nobody and the walk terminates
-  (guards that already held: intact chain, B left the position, B expired, plain deletes)
-
-contract test with the includeDelegated check removed
-  ✕ rejects an includeDelegated that is not a boolean
+an ended grant mints nothing › a grant derived after its parent was revoked …   -  "late": false, +  "late": true,
+a parent's conditions … › an unresolvable condition on the parent denies …      Expected: false  Received: true
+a parent's conditions … › only a permit can be a parent …                       -  "b": false, +  "b": true,
+depth › the smallest maxDepth above a grant binds it …                         -  "c": false, +  "c": true, (d too)
+depth › a chain deeper than 256 links is void                                   -  "l257": false, +  "l257": true,
+cost › one evaluation over a 200-link chain reads each grant at most once      Expected: <= 200  Received: 19900
+cost › one subjectsForTarget call over a 200-link chain …                       Expected: <= 200  Received: 19900
+a revocation is final › put() over a revoked grant is refused …                 Expected: "revoked"  Received: undefined
+a revocation is final › a put that races a revocation never undoes it           Expected: "revoked"  Received: undefined
+… writes on a SPARQL store › an existing grant is replaced by one update, conditional …   Expected pattern: /FILTER\(/
+grant templates › re-applying after a revocation creates a new grant …          (same id reused)
+hard delete … › expired grants below are not live (in memory, linked)
+… revoke (hard delete) › answers whether it deleted / a grant derived while the delete runs is not orphaned
 ```
 
-After the fixes: put tests 9/9, delegation tests 21/21, contract tests pass.
+The first fix's tests (put keeps links, plain vs cascading revocation, hard-delete refusal) still pass.
 
-**Live store.** A throwaway Fuseki 6.2.0 (its own container and port, in-memory dataset) ran 10
-concurrent `put()`s of one grant that has a derived grant pointing at it:
+**Real store.** A throwaway Fuseki 6.2.0 (its own container and port, in-memory dataset), with
+`ACCESS_TEST_FUSEKI_URL=http://127.0.0.1:3391/scratch`:
 
 ```
-0.2.0:  payloads 9 / 10, derived grant's edge 0, registry version values 2 / 1   (two runs)
-fixed:  payloads 1,      derived grant's edge 1, registry version values 1       (two runs)
+✓ ten concurrent puts leave one payload, one registry version and the derived grant's edge
+✓ a revocation racing puts is never undone
+✓ a plain revocation of B keeps C and D; includeDelegated voids them; A is unaffected
+✓ a hard delete of B is refused while C and D are live
+Tests: 4 passed, 4 total        (run 5 times, all passed; skipped without the variable)
 ```
 
 **Landing gate** (timed, in the branch):
 
 ```
-$ npm run typecheck        [exit 0, 1.9s]
-$ npm test                 Test Suites: 10 passed, 10 total
-                           Tests:       89 passed, 89 total        [exit 0, 2.5s]
-$ npm run build            ✔ Build successful with warnings        [exit 0, 7.1s]
-                           (the known @jest/globals warning, backlog 001)
-$ npm pack --dry-run       total files: 78, package size: 52.7 kB  [exit 0, 0.6s]
+$ npm run typecheck        [exit 0, 3.1s]
+$ npm test                 Test Suites: 1 skipped, 10 passed, 10 of 11 total
+                           Tests:       4 skipped, 111 passed, 115 total     [exit 0, 6.1s]
+$ npm run build            ✔ Build successful with warnings (the known @jest/globals warning)  [exit 0, 3.3s]
+$ npm pack --dry-run       total files: 78, package size: 64.9 kB             [exit 0, 0.5s]
 ```
 
-### Deviations
+### Deviations and open items
 
-- **Bug 1 follows the owner's rule, not the review's premise.** The review asked for revocation to
-  cascade transitively by default. The owner ruled that a derived grant stands on its own, with the
-  cascade opt-in (`includeDelegated`). The first test set, written for the review's version, was
-  dropped before any code was written for it.
-- **Release is minor, not the 0.2.1 patch first planned**, for the reasons above.
-- **Hard delete refuses rather than converting to an event.** `revoke(grantId)` has no actor or time
-  to record, and "removes the grant or fails" keeps its meaning.
-- **Every link is checked, not only the direct parent.** This is needed for the cascade walk, and it
-  closes a gap: a grant below a broken link used to evaluate.
-- **"Not in force before the parent's `from`."** The old parent-validity check covered both ends of
-  the parent's window. The rule drops the end. The start stays, as a bound from the parent's record:
-  without it, a grant would be in force before the grant it came from.
-- **The views apply the chain check.** This was not asked for. Without it, the admin views would list
-  grants below an `includeDelegated` revocation as effective.
+- **Not done: "grantedBy must be the parent's holder".** The package cannot tell a WebID from a
+  membership IRI, and it has no membership→person resolution. The evaluator sees only the requester's
+  memberships. The options are in the backlog, for an owner decision. Until then, who wrote a derived
+  grant is up to the host's `put()` caller. Timing, effect, bounds, conditions and depth are enforced.
+- **SPARQL paths that stay two requests:** put plus the version bump, and the hard-delete check plus
+  the delete. The DSL writes one shape per request and cannot test liveness (it lives in the payload)
+  in a delete. Both are one transaction on a transactional store. Backlog, with options.
+- **A brand-new grant id on SPARQL** is written without a condition (there is no "insert if absent"
+  write). Backlog.
+- **No in-process SPARQL engine in the unit suite.** The SPARQL write path is covered by a store that
+  returns rows and records updates, and by the Fuseki integration test.
+- **Release is minor**, for the reasons above.
 
 ### Follow-ups
 
-In [`docs/backlog/002-access-fixes-follow-ups.md`](../backlog/002-access-fixes-follow-ups.md):
-
-- Grants someone gave should stay manageable by whoever holds the position next. Grants carry no
-  position link, so this is a design item.
-- The policy version can lose a bump under concurrent writers. An atomic increment needs a numeric
-  stored version.
-- The hard-delete check and the delete are two steps.
-- `maxDepth` binds one link, not the subtree.
-- A widened revocation is not attributed.
-- The views still ignore validity windows.
+In `docs/backlog/002-access-fixes-follow-ups.md`:
+- holder check (open);
+- management by position;
+- the two-request SPARQL paths;
+- unconditional new-id writes;
+- edges stripped under 0.2.0;
+- unattributed widening;
+- views and validity windows.
 
 ## Details
 
-- **Why the delete stripped links.** Core 3 compiles `DeleteBuilder.from(AccessGrantEntity, {id})` to
-  `DELETE { <g> ?p ?o . ?s ?p2 <g> . … } WHERE { <g> a cnacl:AccessGrant . { <g> ?p ?o } UNION { ?s ?p2 <g> } }`.
-  The delete removes the node and every link to it. `InMemoryDataset.deleteNode` does the same
-  unless the query says `keepIncoming`.
-- **Why upsert is atomic.** `Shape.upsert(values).for(id)` lowers to a single
-  `DELETE { <g> <p> ?old_p … } INSERT { <g> a cnacl:AccessGrant . <g> <p> "v" … } WHERE { OPTIONAL { … UNION … } }`,
-  and `SparqlDataset.updateQuery` sends it as one request. `derivedFromGrant` is not a `contains`
-  property, so no owned-link check query runs before it. A SPARQL update request is applied as one
-  unit, so a failed upsert changes nothing, and a concurrent one replaces every named property.
-- **Clearing optional values.** `undefined` for a named property still appears in the upsert's
-  DELETE and adds no INSERT, so the old value goes. `grantToValues` is unchanged. The repository adds
-  the `undefined` defaults, so the exported mapping returns what it returned before.
-- **Edges lost under 0.2.0.** Payloads were never affected, and the evaluator, the views and the
-  hard-delete check all read `derivedFrom` from payloads. The `derivedFromGrant` edge comes back for
-  a derived grant the next time it is put.
-- **InMemoryDataset cannot show the duplicate.** Its `create` on an existing id replaces fields, so
-  the doubled payload appears only on a SPARQL store. The unit suite shows it structurally: a
-  recording `SparqlDataset` receives two updates from 0.2.0 and one now. The live Fuseki run shows
-  the effect.
-- **Test stores.** The put tests use core 3's `InMemoryDataset`, wrapped to fail grant writes on
-  demand and to read the grant after every write, so each intermediate state is checked (0.2.0
-  passed through a state with no grant). The delegation tests run the hard-delete cases on both
-  repositories.
+- **Why the old put stripped links.** Core 3 compiles a typed delete by id to
+  `DELETE { <g> ?p ?o . ?s ?p2 <g> . … } WHERE { … }`, which deletes every link to the grant as well.
+- **The conditional update.** `AccessGrantEntity.update(values).where(item => item.equals({id}).and(item.payload.equals(raw)))`
+  compiles to one `DELETE { ?a0 … } INSERT { ?a0 … } WHERE { ?a0 a cnacl:AccessGrant ; cnacl:payload ?a0_payload . FILTER(?a0 = <g> && ?a0_payload = "…") OPTIONAL { … } }`.
+  When the payload changed in between, it matches nothing; the read-back sees someone else's payload
+  and retries with the fresh state. A revocation that landed meanwhile then makes the put fail with
+  `revoked`.
+- **Transactions.** `InMemoryDataset` declares `'transactions'`. Queries run through
+  `inTransaction(query, txId)`. A commit is refused when the store was written since the transaction
+  began; the repository then retries from a fresh read. Without transactions (`SparqlDataset`) the
+  conditional-update path is used.
+- **Why evaluation needs both the timing check and the write check.** The evaluation check compares
+  the child's stored `grantedAt` with the parent's end, so data written by any tool is judged.
+  `put()` checks the parent against the repository's clock, so a caller cannot backdate `grantedAt`
+  to mint from an ended parent.
+- **Cost.** `DelegationChecker` is seeded with the candidate grants, reads each missing ancestor once,
+  and memoizes each grant's chain state (depth, smallest `maxDepth` above, inherited conditions).
+  200 chained grants held by one actor: 0 extra reads, against 19,900 before.
+- **`fromSnapshot`** restores without write checks: a snapshot holds grants that were valid when
+  written, including grants whose parents have ended since.
