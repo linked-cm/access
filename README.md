@@ -46,7 +46,9 @@ along the whole chain, at every evaluation and when it is written:
   voids every grant below, at any depth. Use it for compromise or misuse.
 - **Fixed once written.** A grant's `assignee`, `assigneeKind`, `provenance.grantedBy`,
   `provenance.grantedAt` and `derivedFrom` never change: a re-put that changes them is refused, and a
-  different holder is a new grant. A revoked grant is final. A hard delete removes only a grant that is
+  different holder is a new grant. A derived grant may then only narrow (`widening-refused` otherwise),
+  whether or not its ancestors have ended; root grants are the app's to change. Every change to an existing
+  grant carries `provenance.revisedBy` and `revisedAt`, set by the host from the authenticated actor. A revoked grant is final. A hard delete removes only a grant that is
   neither revoked nor anybody's parent, and a new grant cannot take an id other grants name as their parent.
   Dates are ISO instants with `Z` or an offset.
 

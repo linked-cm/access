@@ -284,6 +284,49 @@ $ npm pack --dry-run       total files: 78, package size: 76.3 kB    [exit 0, 0.
 Fuseki 6.2.0 (throwaway container, own port): 4 passed, two runs
 ```
 
+### Addendum: narrowing only, and attributed changes
+
+A re-check confirmed six of the seven re-review items fixed, and that adding a kind to a grant without
+one is safe. It found two more:
+
+- **Medium: a derived grant could be widened after its parent ended, and then hand on authority.** Only
+  the identity fields were frozen. Now a derived grant may only narrow after it is created, whether or
+  not its ancestors have ended. `put()` refuses with `widening-refused` any of:
+  - an action added, or a broader target (not contained in the old one);
+  - an earlier `from`, or a later or removed `until`;
+  - a condition removed;
+  - delegation turned on, a higher `maxDepth`, or more attenuation actions.
+
+  The result is also re-checked against the parent's record (`boundedByParent`). Root grants are the
+  app's to change. The reviewer's scenario is a test: with the parent revoked, the expired child re-put
+  wider and delegable is refused; Bob has no review access, and a grant from Bob to Mallory is refused.
+- **Low: template re-application misattributed the change.** The contract gains optional
+  `provenance.revisedBy`/`revisedAt` (an ISO instant with an offset). `put()` over an existing grant
+  that changes anything requires both; the host sets them from the authenticated actor. A `revisedAt`
+  earlier than the stored one (or than `grantedAt`) is refused, and `grantedBy`/`grantedAt` stay frozen.
+  Template re-application sets them.
+- **Release note (no code change):** on SPARQL stores the put and the version bump are two requests, so
+  concurrent writers can both write N+1. Hosts that cache decisions by `policyVersion` should invalidate
+  on revoke rather than rely on the version alone. This was already true on main; it is in the changeset.
+
+**Tests:**
+- `src/evaluator/narrowOnly.test.ts` (15, both repositories): the reviewer's scenario; each kind of
+  widening; delegation turned on; narrowing after the parent ended; root grants; attribution required;
+  `revisedAt` never going back; template re-application.
+- Before the fix, 11 of 15 failed. The 4 that already passed are guards: narrowing allowed, and root
+  grants may change.
+- Fixtures that change existing grants now carry `revisedBy`/`revisedAt`.
+
+**Gate:**
+
+```
+$ npm run typecheck        [exit 0, 1.5s]
+$ npm test                 Tests: 4 skipped, 187 passed, 191 total   [exit 0, 3.9s]
+$ npm run build            ✔ Build successful with warnings (the known @jest/globals warning)  [exit 0, 2.3s]
+$ npm pack --dry-run       total files: 78, package size: 79.8 kB    [exit 0, 0.3s]
+Fuseki 6.2.0 (throwaway container, own port): 4 passed, two runs
+```
+
 ## Details
 
 - **Why the old put stripped links.** Core 3 compiles a typed delete by id to

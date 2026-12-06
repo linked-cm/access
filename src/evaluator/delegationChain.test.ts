@@ -190,7 +190,8 @@ describe('an ended grant mints nothing', () => {
   it('a grant derived before its parent ended can still be narrowed', async () => {
     const repository = await repositoryWith(chain());
     await revokeGrantAsEvent(repository, id('b'), PLAIN);
-    const narrowed = { ...grant('c', 'b', 2), validity: { until: '2026-08-30T00:00:00.000Z' } };
+    const c = grant('c', 'b', 2);
+    const narrowed = { ...c, validity: { until: '2026-08-30T00:00:00.000Z' }, provenance: { ...c.provenance, revisedBy: holder('b'), revisedAt: NOW } };
     await repository.put(narrowed);
     expect(await repository.grantById(id('c'))).toEqual(narrowed);
   });

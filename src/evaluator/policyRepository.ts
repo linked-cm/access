@@ -5,7 +5,10 @@
  * receives `{ policyVersion, grants }` as serialized JSON — decision 2).
  */
 import { type AccessGrant, type AccessRevocation, assertAccessGrant, deserializeGrant } from '../contracts/access.js';
-import { DelegationChecker, delegationVerdict, holderCheck, type HoldingLookup, type HoldingResolver, instantTime } from './evaluator.js';
+import {
+  boundedByParent, DelegationChecker, delegationVerdict, holderCheck, type HoldingLookup, type HoldingResolver, instantTime,
+  selectorContains,
+} from './evaluator.js';
 
 /**
  * A grant store that could not be read.
@@ -56,6 +59,10 @@ export type GrantWriteRefusal =
   | 'id-in-use'
   /** A date that is not an ISO instant with `Z` or an offset. */
   | 'invalid-instant'
+  /** A change that widens a derived grant: after creation it may only narrow. */
+  | 'widening-refused'
+  /** A change to an existing grant without `provenance.revisedBy`/`revisedAt`, or going back in time. */
+  | 'revision-unattributed'
   /** The grant kept changing under the write; nothing was written. */
   | 'conflict';
 
@@ -114,8 +121,51 @@ function nonInstants(grant: AccessGrant): string[] {
     ['validity.until', grant.validity?.until],
     ['provenance.grantedAt', grant.provenance.grantedAt],
     ['revocation.revokedAt', grant.revocation?.revokedAt],
+    ['provenance.revisedAt', grant.provenance.revisedAt],
   ];
   return dates.filter(([, value]) => value !== undefined && Number.isNaN(instantTime(value))).map(([name]) => name);
+}
+
+/** JSON with sorted keys, so equal values compare equal whatever order their keys were written in. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).filter((key) => (value as Record<string, unknown>)[key] !== undefined).sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** What a change would widen on a grant (empty when it only narrows or keeps). */
+function widenedFields(existing: AccessGrant, grant: AccessGrant): string[] {
+  const widened: string[] = [];
+  if (!grant.actions.every((action) => existing.actions.includes(action))) widened.push('actions');
+  if (!selectorContains(existing.target, grant.target)) widened.push('target');
+  if (existing.effect === 'prohibit' && grant.effect === 'permit') widened.push('effect');
+  const oldFrom = Date.parse(existing.validity?.from ?? '');
+  const newFrom = Date.parse(grant.validity?.from ?? '');
+  if (existing.validity?.from !== undefined && !(newFrom >= oldFrom)) widened.push('validity.from');
+  const oldUntil = Date.parse(existing.validity?.until ?? '');
+  const newUntil = Date.parse(grant.validity?.until ?? '');
+  if (existing.validity?.until !== undefined && !(newUntil <= oldUntil)) widened.push('validity.until');
+  const kept = new Set(grant.conditions.map(canonical));
+  if (!existing.conditions.every((condition) => kept.has(canonical(condition)))) widened.push('conditions');
+  const before = existing.delegation?.delegable ? existing.delegation.attenuation : undefined;
+  const after = grant.delegation?.delegable ? grant.delegation.attenuation : undefined;
+  if (after) {
+    if (!before) widened.push('delegation');
+    else {
+      if (after.maxDepth > before.maxDepth) widened.push('delegation.maxDepth');
+      if (!after.actions.every((action) => before.actions.includes(action))) widened.push('delegation.actions');
+    }
+  }
+  return widened;
+}
+
+/** Does `grant` change anything on `existing`, apart from who revised it and when? */
+function changesAnything(existing: AccessGrant, grant: AccessGrant): boolean {
+  const unrevised = (value: AccessGrant) => ({ ...value, provenance: { ...value.provenance, revisedBy: undefined, revisedAt: undefined } });
+  return canonical(unrevised(existing)) !== canonical(unrevised(grant));
 }
 
 /** Who holds a grant and where it came from: fixed once the grant exists. */
@@ -139,6 +189,10 @@ function changedIdentity(existing: AccessGrant, grant: AccessGrant): string[] {
  * - Who holds a grant and where it came from never change once it exists: `assignee`,
  *   `assigneeKind` (one may be added to a grant written before it), `provenance.grantedBy`,
  *   `provenance.grantedAt` and `derivedFrom`. A different holder means a new grant.
+ * - A derived grant only NARROWS after it is created (`widenedFields`), whether or not its ancestors
+ *   have ended, and still sits inside its parent's record. A root grant is the app's to change.
+ * - Every change to an existing grant names who made it and when (`provenance.revisedBy`/`revisedAt`),
+ *   and `revisedAt` never goes back.
  * - A NEW grant says what its assignee is (`assigneeKind`), and may not take an id that other grants
  *   name as their parent (`referenced`): re-creating a deleted parent would revive its chain.
  * - A NEW derived grant needs a parent that is in force now, a delegator who holds it now (by the
@@ -166,6 +220,26 @@ export function grantWriteRefusal(
   const changed = existing ? changedIdentity(existing, grant) : [];
   if (changed.length > 0) {
     return new GrantWriteError('immutable-changed', grant.id, `grant ${grant.id}: ${changed.join(', ')} cannot change; a different holder or origin is a new grant`);
+  }
+  if (existing?.derivedFrom) {
+    const widened = widenedFields(existing, grant);
+    if (widened.length > 0) {
+      return new GrantWriteError('widening-refused', grant.id, `grant ${grant.id} is derived, so it may only narrow; this widens ${widened.join(', ')}`);
+    }
+    const parent = lookup(existing.derivedFrom.grantId);
+    if (!parent || !boundedByParent(grant, parent)) {
+      return new GrantWriteError('delegation-invalid', grant.id, `grant ${grant.id} is outside its parent's record`);
+    }
+  }
+  if (existing) {
+    const revisedAt = grant.provenance.revisedAt;
+    if (changesAnything(existing, grant) && (!grant.provenance.revisedBy || !revisedAt)) {
+      return new GrantWriteError('revision-unattributed', grant.id, `grant ${grant.id}: a change needs provenance.revisedBy and revisedAt (the authenticated actor and the time)`);
+    }
+    const floor = existing.provenance.revisedAt ?? existing.provenance.grantedAt;
+    if (revisedAt !== undefined && !(Date.parse(revisedAt) >= Date.parse(floor))) {
+      return new GrantWriteError('revision-unattributed', grant.id, `grant ${grant.id}: revisedAt ${revisedAt} is earlier than ${floor}`);
+    }
   }
   if (!existing && !grant.assigneeKind) {
     return new GrantWriteError('assignee-kind-missing', grant.id, `grant ${grant.id}: a new grant needs assigneeKind (person, membership, role, post or group)`);

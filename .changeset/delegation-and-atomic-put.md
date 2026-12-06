@@ -51,6 +51,13 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
     `provenance.grantedBy` or `provenance.grantedAt` would (`'immutable-changed'`; a kind may be added to
     a grant that had none). A different holder means a new grant. Template re-application keeps the
     original `grantedBy`/`grantedAt`;
+  - it is derived and the change would widen it (`'widening-refused'`): an action added, a broader target,
+    an earlier `from`, a later or removed `until`, a condition removed, delegation turned on, a higher
+    `maxDepth` or more attenuation actions. A derived grant only narrows after it is created, whether or
+    not its ancestors have ended; root grants are the app's to change;
+  - it changes an existing grant without **`provenance.revisedBy` and `provenance.revisedAt`** (new, optional
+    on the contract; the host sets them from the authenticated actor), or `revisedAt` is earlier than the
+    stored one (`'revision-unattributed'`). Template re-application sets them;
   - it is new and its id is named as a parent by other grants (`'id-in-use'`);
   - a date is not an ISO instant with `Z` or an offset (`'invalid-instant'`);
   - it is a new derived grant whose parent is not in force by the **repository's clock**, or whose chain
@@ -87,6 +94,12 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
 - `GrantWriteError`, `grantWriteRefusal`, `revocationAfter`;
 - `descendantGrantIds`, `instantTime`, `DelegatedGrantsError`;
 - `AccessRevocation`, `PolicyRepositoryOptions`.
+
+**Policy version on SPARQL stores.** There, the grant write and the policy-version bump are two requests,
+so two concurrent writers can both write version N+1. A host that caches decisions by `policyVersion`
+should not rely on the version alone after a revocation on a SPARQL store, and should invalidate its cache
+on revoke. This was already true before this release; it is not a regression. On a transactional store
+the write and the bump are one transaction.
 
 Stored data needs no migration: namespace, term and shape IRIs are unchanged, and grants written by
 0.2.x read as before. Stored grants that break the new rules (for example a depth that is not the

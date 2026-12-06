@@ -187,6 +187,13 @@ export interface AccessProvenance {
    * always win over this.
    */
   assigneeLabel?: string;
+  /**
+   * Who last changed the grant, and when (an ISO instant with `Z` or an offset). Set by the host from
+   * the authenticated actor on every write that changes an existing grant; `grantedBy`/`grantedAt`
+   * keep saying who created it.
+   */
+  revisedBy?: string;
+  revisedAt?: string;
 }
 
 export interface AccessRevocation {
@@ -218,7 +225,10 @@ export interface AccessGrant {
    * `provenance.grantedAt` falling while the parent was in force, and
    * `provenance.grantedBy` holding the parent then), so a stored-but-overbroad
    * delegation still never grants anything. A derived grant stands on its own:
-   * when its parent ends later, it keeps working (see `revocation`).
+   * when its parent ends later, it keeps working (see `revocation`). After it is
+   * created it may only NARROW (fewer actions, a narrower target, a shorter
+   * window, more conditions, less delegation), whether or not its ancestors
+   * have ended.
    */
   derivedFrom?: { grantId: string; depth: number };
   /**

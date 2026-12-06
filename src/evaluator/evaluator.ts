@@ -349,22 +349,33 @@ function linkState(
   return { holds: true, selfAssigned, legacy, inherited: [...above.inherited, ...parent.conditions], depth, depthCap };
 }
 
-/** One link: the child sits inside the parent's record, and was granted while the parent was in force. */
-function linkHolds(child: AccessGrant, parent: AccessGrant, at: string): boolean {
+/** Instants compare as times, never as strings (offsets differ); undefined stays undefined. */
+const time = (value?: string) => (value === undefined ? undefined : Date.parse(value));
+
+/**
+ * Does `child` sit inside its parent's RECORD — the parent a delegable permit, the child's actions
+ * within the attenuation, its target within the parent's, its `until` no later than the parent's?
+ * (The parent's state — ended or not — is not part of it.)
+ */
+export function boundedByParent(child: AccessGrant, parent: AccessGrant): boolean {
   if (parent.effect !== 'permit') return false;
   if (!parent.delegation?.delegable || !parent.delegation.attenuation) return false;
   const bounds = parent.delegation.attenuation;
   if (!child.actions.every((action) => bounds.actions.includes(action))) return false;
   if (!selectorContains(parent.target, child.target)) return false;
-  // Instants compare as times, never as strings (offsets differ). Not comparable → not held.
-  const time = (value?: string) => (value === undefined ? undefined : Date.parse(value));
-  const parentFrom = time(parent.validity?.from);
   const parentUntil = time(parent.validity?.until);
-  // The child's validity may not OUTLIVE the parent's (checked against the record, not voided later)…
   if (parentUntil !== undefined) {
     const childUntil = time(child.validity?.until);
     if (childUntil === undefined || !(childUntil <= parentUntil)) return false;
   }
+  return true;
+}
+
+/** One link: the child sits inside the parent's record, and was granted while the parent was in force. */
+function linkHolds(child: AccessGrant, parent: AccessGrant, at: string): boolean {
+  if (!boundedByParent(child, parent)) return false;
+  const parentFrom = time(parent.validity?.from);
+  const parentUntil = time(parent.validity?.until);
   // …and nothing the parent gave is in force before the parent's own grant starts.
   if (parentFrom !== undefined && !(Date.parse(at) >= parentFrom)) return false;
   // An ended grant mints nothing: the child was granted while the parent was in force.

@@ -56,6 +56,10 @@ const child: AccessGrant = {
 const { derivedFrom: _derivedFrom, ...soloFields } = child;
 const solo: AccessGrant = { ...soloFields, id: 'urn:grant:put:solo' };
 
+/** The grant as changed by its owner: every change to an existing grant names who and when. */
+const rev = (grant: AccessGrant): AccessGrant =>
+  ({ ...grant, provenance: { ...grant.provenance, revisedBy: 'https://webid.example/owner', revisedAt: '2026-09-02T00:00:00.000Z' } });
+
 const REVOCATION = { revokedBy: 'https://webid.example/owner', revokedAt: '2026-09-01T00:00:00.000Z' };
 
 type Row = Record<string, any> & { id: string };
@@ -146,7 +150,7 @@ describe('LinkedPolicyRepository.put keeps links', () => {
     await repository.put(child);
     expect(await derivedFrom(ds, parent.id)).toEqual([child.id]);
 
-    await repository.put({ ...parent, validity: { until: '2027-01-01T00:00:00.000Z' } });
+    await repository.put(rev({ ...parent, validity: { until: '2027-01-01T00:00:00.000Z' } }));
 
     expect(await derivedFrom(ds, parent.id)).toEqual([child.id]);
     expectConsistent(await storedGrant(ds, child.id), child);
@@ -168,7 +172,7 @@ describe('LinkedPolicyRepository.put keeps links', () => {
     const repository = new LinkedPolicyRepository(ds);
     await repository.put(parent);
     await repository.put(child);
-    const updated: AccessGrant = { ...child, validity: { from: '2026-08-03T00:00:00.000Z', until: '2026-11-30T00:00:00.000Z' } };
+    const updated: AccessGrant = rev({ ...child, validity: { from: '2026-08-03T00:00:00.000Z', until: '2026-11-30T00:00:00.000Z' } });
 
     await repository.put(updated);
 
@@ -181,7 +185,7 @@ describe('LinkedPolicyRepository.put keeps links', () => {
     const repository = new LinkedPolicyRepository(ds);
     await repository.put(solo);
     const { validity: _validity, ...rest } = solo;
-    const narrowed: AccessGrant = { ...rest, actions: ['documents.commit'] };
+    const narrowed: AccessGrant = rev({ ...rest, actions: ['documents.commit'] });
 
     await repository.put(narrowed);
 
@@ -196,7 +200,7 @@ describe('LinkedPolicyRepository.put is atomic', () => {
     await repository.put(solo);
 
     ds.failGrantWrites = true;
-    await expect(repository.put({ ...solo, actions: ['documents.read'], validity: undefined })).rejects.toThrow('store unreachable');
+    await expect(repository.put(rev({ ...solo, actions: ['documents.read'], validity: undefined }))).rejects.toThrow('store unreachable');
     ds.failGrantWrites = false;
 
     expectConsistent(await storedGrant(ds, solo.id), solo);
@@ -208,7 +212,7 @@ describe('LinkedPolicyRepository.put is atomic', () => {
     await repository.put(solo);
 
     ds.watchedId = solo.id;
-    const updated: AccessGrant = { ...solo, validity: { until: '2026-10-31T00:00:00.000Z' } };
+    const updated: AccessGrant = rev({ ...solo, validity: { until: '2026-10-31T00:00:00.000Z' } });
     await repository.put(updated);
 
     expect(ds.states.length).toBeGreaterThan(0);
@@ -222,8 +226,8 @@ describe('LinkedPolicyRepository.put is atomic', () => {
     await repository.put(solo);
 
     ds.watchedId = solo.id;
-    const first: AccessGrant = { ...solo, validity: { until: '2026-10-01T00:00:00.000Z' } };
-    const second: AccessGrant = { ...solo, actions: ['documents.read'], validity: { from: '2026-08-05T00:00:00.000Z' } };
+    const first: AccessGrant = rev({ ...solo, validity: { until: '2026-10-01T00:00:00.000Z' } });
+    const second: AccessGrant = rev({ ...solo, actions: ['documents.read'], validity: { from: '2026-08-05T00:00:00.000Z' } });
     await Promise.all([repository.put(first), repository.put(second)]);
 
     for (const state of ds.states) expect(state).toHaveLength(1);
@@ -343,7 +347,7 @@ describe('LinkedPolicyRepository writes on a SPARQL store', () => {
   });
 
   it('an existing grant is replaced by one update, conditional on what was read', async () => {
-    const updated: AccessGrant = { ...solo, validity: { until: '2026-11-01T00:00:00.000Z' } };
+    const updated: AccessGrant = rev({ ...solo, validity: { until: '2026-11-01T00:00:00.000Z' } });
     const ds = new RecordingSparqlDataset(solo, updated);
     await new LinkedPolicyRepository(ds).put(updated);
 

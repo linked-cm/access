@@ -71,7 +71,7 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
     const values = { ...CLEARED_OPTIONAL_VALUES, ...grantToValues(grant) };
     await this.writeGrant(grant.id, async (existing, tx) => {
       const checker = new DelegationChecker(this, this.clock(), [], this.options.holdings);
-      if (!existing && grant.derivedFrom) await checker.load(grant);
+      if (grant.derivedFrom) await checker.load(grant);
       const referenced = !existing && (await this.childrenOf(grant.id, tx)).length > 0;
       const refusal = grantWriteRefusal(grant, existing, checker.lookup, checker.at, checker.holdingLookup, referenced);
       if (refusal) throw refusal;

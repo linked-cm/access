@@ -88,7 +88,7 @@ describeLive('LinkedPolicyRepository on Fuseki', () => {
   it('ten concurrent puts leave one payload, one registry version and the derived grant\'s edge', async () => {
     for (const entry of chain()) await repository.put(entry);
     await Promise.all(Array.from({ length: 10 }, (_, n) =>
-      repository.put(grant('a', undefined, 0, { policyVersion: n + 2 })).catch((error: unknown) => {
+      repository.put(grant('a', undefined, 0, { policyVersion: n + 2, provenance: { grantedBy: holder('owner'), grantedAt: '2026-08-01T00:00:00.000Z', revisedBy: holder('owner'), revisedAt: NOW } })).catch((error: unknown) => {
         // Losing every retry to the other writers is allowed; writing a broken grant is not.
         if (!(error instanceof GrantWriteError && error.code === 'conflict')) throw error;
       })));
@@ -102,7 +102,7 @@ describeLive('LinkedPolicyRepository on Fuseki', () => {
     await repository.put(grant('a'));
     const cascade = { ...REVOCATION, includeDelegated: true };
     const puts = Array.from({ length: 5 }, (_, n) =>
-      repository.put(grant('a', undefined, 0, { policyVersion: n + 2 })).catch((error: unknown) => error));
+      repository.put(grant('a', undefined, 0, { policyVersion: n + 2, provenance: { grantedBy: holder('owner'), grantedAt: '2026-08-01T00:00:00.000Z', revisedBy: holder('owner'), revisedAt: NOW } })).catch((error: unknown) => error));
     await Promise.all([...puts, repository.revokeAsEvent(id('a'), cascade)]);
 
     expect((await repository.grantById(id('a')))?.revocation).toEqual(cascade);
