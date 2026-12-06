@@ -1,7 +1,7 @@
 ---
 summary: "Access fixes: a derived grant stands on its own unless its parent is revoked with includeDelegated (then the whole chain below is void), hard delete refuses to orphan delegated grants, put() keeps links and writes a grant in one atomic upsert."
 packages: ["@linked.cm/access"]
-status: Implementation
+status: Done
 ---
 
 # 001 · Access fixes
@@ -105,12 +105,14 @@ whole suite.
   Fuseki 6.2.0, 10 concurrent puts: 0.2.0 left 9–10 payloads, a lost child edge and once two
   registry versions; fixed left 1/1/1.
 
-### Phase 2 · Delegation (bug 1, owner rule)
+### Phase 2 · Delegation (bug 1, owner rule) — done
 
 - `src/evaluator/delegationChain.test.ts`: A→B→C→D with B ended each way (plain revoke, expiry,
   position lost, hard-delete attempt); cascade on B and on A; escalation from plain to cascade;
-  bounds still enforced after B ends; broken link mid-chain; understated depth; cycles.
-- Validation: new tests fail before, pass after; suite passes.
+  bounds still enforced after B ends; broken link mid-chain; understated depth; cycles; views.
+  `src/contracts/access.test.ts`: `includeDelegated` round trip and validation.
+- Validation: 16 of 21 failed before (5 guards held: intact chain, position lost, expiry, plain
+  delete), 21/21 after; the contract validation test failed with its check removed; suite 89/89.
 
 ### Phase 3 · Wrap-up
 
@@ -119,3 +121,10 @@ whole suite.
   `npm pack --dry-run`.
 
 Phase 2 depends on nothing in Phase 1; Phase 3 last.
+
+## Review
+
+Self-review after Phase 2 found no medium-or-higher gap left in scope. The low and design items
+(version counter race, hard-delete check/delete as two steps, `maxDepth` per link, unattributed
+widening, views ignoring validity windows, management by position) are in
+`docs/backlog/002-access-fixes-follow-ups.md`. Report: `docs/reports/002-access-fixes.md`.
