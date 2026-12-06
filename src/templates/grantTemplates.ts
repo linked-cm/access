@@ -18,6 +18,7 @@ import {
   canonicalSelector,
   type AccessGrant,
   type AccessRevocation,
+  type AssigneeKind,
   type AccessSelector,
   type ActionName,
 } from '../contracts/access.js';
@@ -69,6 +70,8 @@ export interface PropertyRefinement {
 export interface ApplyTemplateInput {
   template: GrantTemplateId;
   assignee: string;
+  /** What the assignee is (see `AssigneeKind`): written on every grant the template produces. */
+  assigneeKind: AssigneeKind;
   /** Display hint recorded on provenance (e.g. the invite email) — see AccessProvenance.assigneeLabel. */
   assigneeLabel?: string;
   scope: AccessSelector;
@@ -99,6 +102,7 @@ export function templateGrants(input: ApplyTemplateInput): AccessGrant[] {
     id: templateGrantId(input.scope, input.assignee),
     effect: 'permit',
     assignee: input.assignee,
+    assigneeKind: input.assigneeKind,
     actions: [...template.actions],
     target: input.scope,
     conditions: [],
@@ -109,6 +113,7 @@ export function templateGrants(input: ApplyTemplateInput): AccessGrant[] {
     id: refinementGrantId(input.scope, input.assignee, refinement),
     effect: refinement.effect,
     assignee: input.assignee,
+    assigneeKind: input.assigneeKind,
     actions: [...refinement.actions],
     target: { kind: 'property', projectId: projectIdOf(input.scope), classIri: refinement.classIri, propertyIri: refinement.propertyIri },
     conditions: [],

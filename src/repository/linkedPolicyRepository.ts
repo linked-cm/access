@@ -55,7 +55,7 @@ type Tx = string | undefined;
 export class LinkedPolicyRepository implements WritablePolicyRepository {
   private readonly clock: () => string;
 
-  constructor(private readonly ds?: IDataset, options: PolicyRepositoryOptions = {}) {
+  constructor(private readonly ds?: IDataset, private readonly options: PolicyRepositoryOptions = {}) {
     this.clock = options.clock ?? (() => new Date().toISOString());
   }
 
@@ -68,9 +68,9 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
     // (an update replaces only the properties it names). Validates via serializeGrant.
     const values = { ...CLEARED_OPTIONAL_VALUES, ...grantToValues(grant) };
     await this.writeGrant(grant.id, async (existing) => {
-      const checker = new DelegationChecker(this, this.clock());
-      await checker.load(grant);
-      const refusal = grantWriteRefusal(grant, existing, checker.lookup, checker.at);
+      const checker = new DelegationChecker(this, this.clock(), [], this.options.holdings);
+      if (!existing && grant.derivedFrom) await checker.load(grant);
+      const refusal = grantWriteRefusal(grant, existing, checker.lookup, checker.at, checker.holdingLookup);
       if (refusal) throw refusal;
       return { values, payload: values.payload, result: undefined };
     });

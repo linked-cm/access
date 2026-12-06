@@ -1,5 +1,5 @@
 ---
-summary: Follow-ups left by the delegation and write fixes (report 002) — who may derive from a membership-held grant, management by position, and the SPARQL paths that are still two requests.
+summary: Follow-ups left by the delegation, holder-check and write fixes (report 002) — package-stored or credential-backed holdings, a delegate action, the requester side, management by position, and the SPARQL paths that are still two requests.
 packages: ["@linked.cm/access"]
 ---
 
@@ -7,26 +7,28 @@ packages: ["@linked.cm/access"]
 
 Found during [report 002](../reports/002-access-fixes.md). None blocks the release.
 
-- [ ] **Only the parent's holder may derive from it (open: owner decision).** A derived grant should
-  count only if `provenance.grantedBy` is the parent's holder. The package cannot check that today. It
-  cannot tell a WebID from a membership IRI, since both are plain IRIs in `assignee`. It has no
-  membership→person resolution: the evaluator sees only the requester's memberships, which the host
-  resolves (`PermissionContext.memberships`). Options:
-  1. A host-supplied holder resolver (like condition resolvers): `isHolder(assignee, webId, at)`.
-     The evaluator and `put()` use it; when it is unregistered or fails, derived grants of
-     membership-held parents fail closed.
-  2. Put the assignee's kind in the contract (for example `assigneeKind: 'agent' | 'membership'`),
-     check `grantedBy === assignee` for agents, and use option 1 for memberships.
-  3. Allow delegation only from grants assigned to a WebID (`delegable` requires an agent assignee).
-     That is simple, but it excludes the position case the owner cares about.
-
-  First question: is the delegator's membership something the host can attest at write time
-  (`put()` runs server side), or must evaluation re-check it?
+- [ ] **Holdings stored by the package (only if a consumer has no org model).** Today memberships and
+  posts come from the app through the holding resolver (plan 003). If the package ever stores them, use
+  `@_linked/org` `Membership` with `org:memberDuring` and PROV-O for issuer and invalidation, not new
+  `cnacl` terms. That adds the `@_linked/org` dependency, and the issuer check (`grants.manage` on the
+  instance) would then be the package's.
+- [ ] **Holdings backed by verifiable credentials.** A holding proven by a credential, verified against its
+  issuer and status list, with the evidence and its expiry on the decision (Create Now's model §9). It would be
+  one more resolver source; records from apps stay trusted as the app's word.
+- [ ] **A `delegate` action.** Create Now's model (§6) lists `delegate` as an action; this contract instead
+  makes delegation a property of the parent (`delegation.delegable` + attenuation), which the holder check
+  relies on. Adding `delegate` to the closed vocabulary (for example, required on the delegator's own grant)
+  is an owner decision.
+- [ ] **Requester side.** The evaluator still takes the actor's memberships from the host
+  (`PermissionContext.memberships`). Deriving them from holdings would give one source for both sides; it
+  changes who resolves roles.
+- [ ] **A Logos mapping.** Role IRIs as `urn:` non-actors, and keeping membership graphs separate from
+  where they are written, for a cryptographic enforcement layer.
 - [ ] **Grants someone gave stay manageable by whoever holds the position next.** When B leaves a
   position, the grants B gave before then stay valid, but nobody inherits the right to manage them.
-  Grants carry no position link: `provenance.grantedBy` is a WebID and `provenance.basis` a free
-  string. Management by position needs grants (or their provenance) tied to a position. This is a
-  design item and it changes the contract; it is related to the item above.
+  Grants now say what their assignee is (`assigneeKind`), and a post's holders come from the app's
+  records (plan 003), which is the base for this. What is missing is the management side: letting the
+  post's current holder manage what earlier holders gave.
 - [ ] **SPARQL: put and the version bump are two requests.** On a transactional store they are one
   transaction. On SPARQL they are two updates, because the DSL writes one shape per request. So a
   failure between them leaves the grant written and the version unmoved, and two writers that read

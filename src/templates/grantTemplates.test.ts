@@ -25,7 +25,7 @@ function context(actor: string, memberships: string[] = []): PermissionContext {
 }
 
 const applyInput = (overrides: Partial<Parameters<typeof applyTemplate>[1]> = {}) => ({
-  template: 'reviewer' as const, assignee: REVIEWER, scope, grantedBy: ADMIN, now: NOW, policyVersion: 1, ...overrides,
+  template: 'reviewer' as const, assignee: REVIEWER, assigneeKind: 'person' as const, scope, grantedBy: ADMIN, now: NOW, policyVersion: 1, ...overrides,
 });
 
 describe('grant templates (plan T9c matrix)', () => {
@@ -69,7 +69,7 @@ describe('grant templates (plan T9c matrix)', () => {
   it('effective-person view names direct and team paths; resource view lists both subjects', async () => {
     const repo = new InMemoryPolicyRepository();
     await applyTemplate(repo, applyInput());
-    await applyTemplate(repo, applyInput({ template: 'mapper', assignee: TEAM }));
+    await applyTemplate(repo, applyInput({ template: 'mapper', assignee: TEAM, assigneeKind: 'group' }));
 
     const effective = await effectiveAccessForActor(repo, { actorWebId: REVIEWER, membershipIds: [TEAM] });
     expect(effective.map(({ path }) => path.via).sort()).toEqual(['direct', 'membership']);

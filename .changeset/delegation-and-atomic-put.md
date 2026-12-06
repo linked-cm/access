@@ -19,6 +19,21 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
 - **Depth.** `derivedFrom.depth` must be exactly the parent's depth + 1 (root 0). A grant below may sit
   no deeper than the **smallest** `maxDepth` above it (a delegate cannot raise it), and never deeper than
   `MAX_DELEGATION_DEPTH` (256). A broken link anywhere voids everything below it.
+- **Only a holder may derive.** A derived grant counts only if `provenance.grantedBy` held the parent at
+  `grantedAt`. **`assigneeKind` is new and required on new grants** (`put()` refuses one without it with
+  `GrantWriteError('assignee-kind-missing')`; `ApplyTemplateInput` requires it). It is `person` (the WebID
+  itself), `membership`, `role`, `post` or `group` (held through the app's records). Grants without a kind
+  count if `grantedBy` is the assignee, or through any holding record.
+- **Holding resolver.** Memberships and posts come from the app. Register a `HoldingResolver` (`Holding`
+  records: holder, membership or post, organization, role, interval, issuer, `selfAssigned`, revocation):
+  - on the evaluator (`new AccessEvaluator(repo, resolvers, clock, { holdings })`);
+  - on the repositories (`{ holdings }`);
+  - on the views.
+
+  The package checks the records' dates and revocation and trusts them as the app's word. **Without a
+  resolver, delegation from membership-, role-, post- or group-held grants fails closed.** The decision
+  gains `delegations` (`holds`, `reason`, `selfAssigned`) and lists unresolved holder checks in
+  `unresolvedConditions` as `holdings`.
 - **`includeDelegated` voids the whole chain.** `revokeGrantAsEvent(repo, id, { revokedBy, revokedAt, includeDelegated: true })`
   (also on the management API's `revokeGrant` input) voids every grant derived from it at any depth. Use
   it for compromise or misuse. A plain revocation can be widened to it later; the original who/when are kept.
@@ -41,6 +56,7 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
 - `applyTemplate` after a revocation writes the next generation (`<id>:r2`, `<id>:r3`, …) instead of
   overwriting the revoked grant.
 - `InMemoryPolicyRepository.fromSnapshot` restores grants as stored, without the write checks.
+  `InMemoryPolicyRepository.put` returns a promise: await it.
 
 **`LinkedPolicyRepository`.**
 - `put()` no longer deletes and re-creates the grant. That stripped the `cnacl:derivedFromGrant` edge
@@ -55,7 +71,8 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
 - Edges already lost under 0.2.0 come back when each derived grant is put again.
 
 **New exports:**
-- `DelegationChecker`, `delegationVerdict`, `delegationHolds`, `MAX_DELEGATION_DEPTH`;
+- `DelegationChecker`, `delegationVerdict`, `delegationHolds`, `holderCheck`, `MAX_DELEGATION_DEPTH`;
+- `AssigneeKind`, `ASSIGNEE_KINDS`, `Holding`, `HoldingResolver`, `DelegationOutcome`, `DelegationFailure`;
 - `GrantWriteError`, `grantWriteRefusal`, `revocationAfter`;
 - `liveDelegatedGrantIds`, `isLiveDelegation`, `DelegatedGrantsError`;
 - `AccessRevocation`, `PolicyRepositoryOptions`.

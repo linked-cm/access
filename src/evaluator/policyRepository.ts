@@ -5,7 +5,7 @@
  * receives `{ policyVersion, grants }` as serialized JSON — decision 2).
  */
 import { type AccessGrant, type AccessRevocation, assertAccessGrant, deserializeGrant } from '../contracts/access.js';
-import { delegationVerdict } from './evaluator.js';
+import { DelegationChecker, delegationVerdict, holderCheck, type HoldingLookup, type HoldingResolver } from './evaluator.js';
 
 /**
  * A grant store that could not be read.
@@ -46,8 +46,10 @@ export type GrantWriteRefusal =
   | 'revoked'
   /** `derivedFrom` differs from the stored grant's: a grant's origin never changes. */
   | 'derivation-changed'
-  /** A new derived grant whose parent cannot hand it on now (ended, prohibit, bounds, chain). */
+  /** A new derived grant whose parent cannot hand it on now (ended, prohibit, bounds, chain, holder). */
   | 'delegation-invalid'
+  /** A new grant without `assigneeKind`. */
+  | 'assignee-kind-missing'
   /** The grant kept changing under the write; nothing was written. */
   | 'conflict';
 
@@ -63,6 +65,8 @@ export class GrantWriteError extends Error {
 export interface PolicyRepositoryOptions {
   /** The repository's own clock (ISO instants) for write-time checks; never the caller's data. */
   clock?: () => string;
+  /** Where memberships and posts come from, for the holder check of new derived grants. */
+  holdings?: HoldingResolver;
 }
 
 /**
@@ -98,14 +102,17 @@ function endedAt(grant: AccessGrant, now: string): boolean {
  *
  * - A revoked grant is final.
  * - `derivedFrom` never changes after a grant is created.
- * - A NEW derived grant needs a parent that is in force now and a chain that holds now: an ended
- *   grant mints nothing, and a prohibit is nobody's parent.
+ * - A NEW grant says what its assignee is (`assigneeKind`).
+ * - A NEW derived grant needs a parent that is in force now, a delegator who holds it now (by the
+ *   holdings `holdings` has fetched), and a chain that holds: an ended grant mints nothing, and a
+ *   prohibit is nobody's parent.
  */
 export function grantWriteRefusal(
   grant: AccessGrant,
   existing: AccessGrant | undefined,
   lookup: (grantId: string) => AccessGrant | undefined,
   now: string,
+  holdings?: HoldingLookup,
 ): GrantWriteError | undefined {
   if (existing?.revocation) {
     return new GrantWriteError('revoked', grant.id, `grant ${grant.id} is revoked; a revocation is final, so write a new grant under a new id`);
@@ -113,12 +120,19 @@ export function grantWriteRefusal(
   if (existing && JSON.stringify(existing.derivedFrom ?? null) !== JSON.stringify(grant.derivedFrom ?? null)) {
     return new GrantWriteError('derivation-changed', grant.id, `grant ${grant.id}: derivedFrom cannot change after the grant is created`);
   }
+  if (!existing && !grant.assigneeKind) {
+    return new GrantWriteError('assignee-kind-missing', grant.id, `grant ${grant.id}: a new grant needs assigneeKind (person, membership, role, post or group)`);
+  }
   if (!existing && grant.derivedFrom) {
     const parent = lookup(grant.derivedFrom.grantId);
     if (!parent || endedAt(parent, now)) {
       return new GrantWriteError('delegation-invalid', grant.id, `grant ${grant.id}: its parent ${grant.derivedFrom.grantId} is missing or not in force, so it cannot hand anything on`);
     }
-    if (!delegationVerdict(grant, lookup, now).holds) {
+    // The repository's clock, not the caller's grantedAt: the delegator must hold the parent now.
+    if (!holderCheck(parent, grant.provenance.grantedBy, now, holdings).holds) {
+      return new GrantWriteError('delegation-invalid', grant.id, `grant ${grant.id}: ${grant.provenance.grantedBy} does not hold its parent ${parent.id} now`);
+    }
+    if (!delegationVerdict(grant, lookup, now, new Map(), holdings).holds) {
       return new GrantWriteError('delegation-invalid', grant.id, `grant ${grant.id} is outside what its delegation chain allows (effect, bounds, depth or validity)`);
     }
   }
@@ -197,7 +211,7 @@ export class InMemoryPolicyRepository implements WritablePolicyRepository {
 
   private readonly clock: () => string;
 
-  constructor(options: PolicyRepositoryOptions = {}) {
+  constructor(private readonly options: PolicyRepositoryOptions = {}) {
     this.clock = options.clock ?? systemClock;
   }
 
@@ -212,10 +226,17 @@ export class InMemoryPolicyRepository implements WritablePolicyRepository {
     return repository;
   }
 
-  /** Upsert; throws `GrantWriteError` (and writes nothing) when `grantWriteRefusal` says no. */
-  put(grant: AccessGrant): void {
+  /**
+   * Upsert; rejects with `GrantWriteError` (and writes nothing) when `grantWriteRefusal` says no.
+   * Writes before it returns unless a new derived grant needs holdings from the resolver, so await it.
+   */
+  async put(grant: AccessGrant): Promise<void> {
     assertAccessGrant(grant);
-    const refusal = grantWriteRefusal(grant, this.grants.get(grant.id), (grantId) => this.grants.get(grantId), this.clock());
+    const existing = this.grants.get(grant.id);
+    const now = this.clock();
+    const checker = new DelegationChecker(this, now, this.grants.values(), this.options.holdings);
+    if (!existing && grant.derivedFrom) await checker.load(grant);
+    const refusal = grantWriteRefusal(grant, existing, (grantId) => this.grants.get(grantId), now, checker.holdingLookup);
     if (refusal) throw refusal;
     this.grants.set(grant.id, grant);
     this.version += 1;

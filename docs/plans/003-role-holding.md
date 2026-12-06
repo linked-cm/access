@@ -1,60 +1,63 @@
 ---
-summary: "Design (not implemented): role-holding records ('person P holds role R from t1 to t2'), so the holder check works for person-held and role-held grants; evaluated by the package, fed by its own store or an app resolver, fail closed."
+summary: "Holder check for delegation: a grant says what its assignee is (assigneeKind), and a derived grant counts only if its grantedBy held the parent at grantedAt — a person directly, memberships/roles/posts/groups through holding records the app supplies via a resolver; fail closed."
 packages: ["@linked.cm/access"]
-status: Ideation
+status: Done
 ---
 
-# 003 · Role holding (holder check for delegation)
+# 003 · Holder check (who may derive a grant)
 
-**Goal.** A derived grant counts only if `provenance.grantedBy` held its parent at `grantedAt`. Today `assignee` is a bare IRI (a WebID, a membership, a position), so the package cannot tell which kind it is or who holds it (report 002, backlog 002).
+**Rule.** A derived grant counts only if `provenance.grantedBy` HELD its parent at `provenance.grantedAt`, and `put()` also requires it by the repository's clock. Holding a parent proves only who held it: the parent must still be `delegable` with attenuation, and the whole chain must hold (plan 001, report 002).
 
-**Contract** (`src/contracts/access.ts`, all additive):
+**Holder kinds** (`AccessGrant.assigneeKind`, required on new grants; `put()` refuses one without it):
+- `person`: the WebID itself (`grantedBy === assignee`), no resolver needed.
+- `membership`: the member of that org:Membership.
+- `role`: a member of a membership whose org:role is R (a per-organization role).
+- `post`: whoever holds that org:Post.
+- `group`: a member of that organization, team or unit.
+
+Grants written before the field existed (no kind) count if `grantedBy === assignee`, or through any record that matches one of the four.
+
+**Holdings come from the app.** Memberships and posts live in the app's graph (W3C ORG in Serve and Create Now). The package stores none and adds no vocabulary term or `@_linked/org` dependency. A host registers a `HoldingResolver` with the evaluator (`options.holdings`), with each repository (`PolicyRepositoryOptions.holdings`), and with the views. It answers normalized records:
 ```ts
-type AssigneeKind = 'agent' | 'role';                        // agent = a person's WebID; role = anything people hold: a position (org:Post), a membership, a team
-interface AccessGrant { /* … */ assigneeKind?: AssigneeKind } // optional: see Migration
-interface RoleHolding { id: string; holder: string /* WebID */; role: string /* IRI grants are assigned to */;
-  validity?: AccessValidity /* when P holds R, [from, until) */; revocation?: AccessRevocation /* final; ends it at revokedAt */;
-  provenance: { issuedBy: string; issuedAt: string; basis?: string }; policyVersion: number }
-// + ActionName 'roles.assign' (additive)
+interface Holding { holder: string; kind: 'membership' | 'post'; held: string; organization?: string; role?: string;
+  interval: { from: string; until?: string }; issuedBy: string; issuedAt: string; selfAssigned: boolean;
+  revocation?: { revokedBy: string; revokedAt: string } }
 ```
+- **Records are trusted as the app's word.** The issuer is not verified; who may assign a role, post or membership is the app's concern (`grants.manage` on that instance, whitepaper 57).
+- **The package checks the window and revocation:** in force at `t` means `from ≤ t < until` and `t < revokedAt`.
+- **It keeps only records of the right kind** for the right holder.
+- **Answers are memoized per call**, keyed by (delegator, assignee, kind), so the cost stays linear.
 
-**Storage.** These are new stored records, one shape next to `AccessGrantEntity`, using the same lossless pattern (queryable fields plus a JSON `payload`). `RoleHoldingEntity`: shape IRI `https://id.create.now/access/shape/access/RoleHoldingEntity` (the package identity `@_linked/access` is unchanged), `targetClass cnacl:RoleHolding`, properties `cnacl:holder` (object), `cnacl:role` (object), `cnacl:validFrom`/`validUntil`/`payload` (existing terms). It adds 3 terms in the unchanged `https://data.create.now/access#` namespace (`RoleHolding`, `holder`, `role`). Existing term and shape IRIs are untouched, and nothing is migrated in place.
+**Fail closed, and say why.** Each derived grant that matched a request gets an entry in `AccessDecision.delegations` (`{grantId, holds, reason?, selfAssigned}`).
+- **No resolver** (`no-holding-resolver`) or **a resolver error** (`holding-resolver-failed`): unresolved, so the grant is also listed in `unresolvedConditions` as `{resolver: 'holdings'}`.
+- **No covering record:** `not-holder`.
+- **A broken chain:** `chain`.
 
-**Who may issue or revoke a holding.** It reuses the grant machinery. The holding counts only if, at `issuedAt`, `issuedBy` held a grant with action `roles.assign` whose target contains the role. That grant is checked by the same chain rules, including this holder check for a role-held `roles.assign` grant, and the recursion is bounded by `MAX_DELEGATION_DEPTH` plus a visited set. Revocation is by the issuer, or by anyone who holds `roles.assign` on the role at the time. Repository writes follow the 002 rules: a revocation is final, `holder`/`role` are immutable, the issuer is checked against the repository clock, and a holding is one conditional write.
-- **Open: role selector.** `{kind: 'instance', projectId, instanceIri: role}` (no contract change) or a new `role` selector kind (cleaner). **Open: root of trust.** Host-written root grants (as today) for the root `roles.assign` (e.g. the org creator's), or roots pinned per dataset?
+**Self-assigned holdings count.** The flag is carried to the decision, so apps can apply stricter rules. The delegation right is the parent's `delegation.delegable` with attenuation: a holding cannot make a non-delegable parent delegable. The contract has no `delegate` action (Create Now's model §6 lists one), so the package does not check one. Adding one would be a new vocabulary item; it is reported, not added.
 
-**Evaluator.** A link child→parent also requires `holderAt(parent, grantedBy, grantedAt)`. `agent`: `grantedBy === parent.assignee`. `role`: a verified holding with `holder = grantedBy`, `role = parent.assignee`, valid at `grantedAt` (`from ≤ t < until`, and `t < revokedAt` if revoked); a holding that ended later does not matter (owner rule: what P gave while holding R stands). Missing, unverifiable, or a resolver error fails closed. `DelegationChecker` memoizes holdings per (holder, role), so the cost stays linear.
+**Targeting roles and posts** uses the existing `instance` selector: `projectId` = the app's project, `instanceIri` = the per-organization role or post IRI. Never target a role node shared across organizations.
 
-**put().** A new derived grant whose parent is role-held needs a verified holding for `grantedBy` at the repository's clock, not at the caller's `grantedAt`. An agent-held parent needs `grantedBy === assignee`. `putRoleHolding` / `revokeRoleHoldingAsEvent` are added to `WritablePolicyRepository`, and the port gains `roleHoldings(holder, role)`.
+**Time.** All checks use the child's `grantedAt`, so a holding that ended later does not matter (owner rule: what was given while holding stands). `put()` uses the repository's clock as well, so a backdated `grantedAt` cannot mint.
 
-**Resolver seam (app-held memberships).** `type RoleHoldingResolver = (q: {holder: string; role: string}) => Promise<RoleHolding[]>`, passed to the evaluator and to the repositories (`options.roleHoldings`). Its records get the same window and revocation checks. A throw means unresolved, which fails closed and is recorded on the decision like a condition.
-- **Open: issuer check for resolver records.** Treat the resolver as a host attestation (skip the `roles.assign` check: simple, and the trust sits with the app), or verify `issuedBy` like stored holdings. My proposal: attest, because Serve's org memberships are already authoritative there.
+**Consumer changes:**
+- new grants need `assigneeKind`, and `ApplyTemplateInput` requires it;
+- hosts register a holding resolver wherever delegated grants come from memberships, roles, posts or groups (otherwise those fail closed);
+- the decision gains `delegations`;
+- `InMemoryPolicyRepository.put` returns a promise (await it).
 
-**Migration (no reliable kind for existing grants).** Leave `assigneeKind` optional. When it is absent, the check passes if **either** `grantedBy === assignee` **or** a verified holding exists. This is safe: a holding that names a WebID as the role needs `roles.assign` on that WebID, which nobody holds by accident. New writes (templates, management) set the kind. Nothing is rewritten. Derived grants of membership-held parents stay void until a holding or a resolver exists. Serve must ship a resolver with the upgrade.
-- **Open: require `assigneeKind` on new grants** (a contract tightening: `put()` refuses grants without it). **Open: requester side.** Should `grantsForActor` also find role-held grants through the actor's current holdings, instead of the host passing `memberships`? That is natural, but it changes who resolves roles. Proposal: a later step, beside "manageable by the role's next holder" (not now).
+**Tests.** `src/evaluator/holderCheck.test.ts` (37):
+- for each kind: in force, ended before `grantedAt`, ended after (still valid), started after, revoked before, missing;
+- person without a resolver;
+- wrong-kind records, and another person's records;
+- no resolver, and a resolver error;
+- memoization;
+- self-assigned with a non-delegable parent (refused) and a delegable one (allowed, flagged);
+- grants without a kind;
+- `put()`: kind missing, holder not in force by the clock, no resolver, and the Linked repository.
 
-**Consumer changes.** Minor release (fold into 0.3.0, which is held until this lands):
-- the new shape and terms register with `storage`;
-- `WritablePolicyRepository` gains 3 methods;
-- evaluator, repository and management option `roleHoldings`;
-- `roles.assign` action;
-- derived grants below role-held parents need holdings or a resolver;
-- the changeset gets a note for hosts.
-
-**Tests:**
-- agent parent: `grantedBy ≠ assignee` is void;
-- role parent: holding valid at `grantedAt` counts; one starting after, ending before, or revoked before `grantedAt` is void;
-- a holding revoked later keeps earlier children (owner rule);
-- a holding issued without `roles.assign` is void, and so is one issued by someone whose own holding ended;
-- `roles.assign` delegated through a role-held chain;
-- a cycle across holdings and grants terminates;
-- resolver records: same window checks, and a throw is unresolved and fails closed;
-- legacy grant without kind: either path, and a WebID-as-role holding needs `roles.assign`;
-- `put()`: no holding at the clock is refused, a revoked holding is final, `holder`/`role` are immutable;
-- `LinkedPolicyRepository` on `InMemoryDataset` and Fuseki (integration), plus the cost bound with holdings;
-- the shape/term IRI pin test (`cnacl.test.ts`) gets the 3 new terms.
-
-**Size.**
-- About 350 lines of source: contract, `RoleHoldingEntity`, terms, evaluator `holderAt` plus memo, write rules, both repositories, resolver option.
-- About 450 lines of tests.
-- 1–2 days including the Fuseki run and the report.
+**Later (backlog 002):**
+- package-stored holdings, if ever (as `@_linked/org` Membership + `memberDuring` + PROV-O);
+- VC-backed holdings, verified against the issuer and status list (Create Now §9);
+- the requester side (deriving the actor's memberships from holdings);
+- management by the next holder;
+- a Logos mapping.

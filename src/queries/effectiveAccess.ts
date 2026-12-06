@@ -7,7 +7,7 @@
  * membership carried it) and revoked grants are excluded from effective
  * access but remain available to history views via `allGrants`.
  */
-import { DelegationChecker, selectorContains } from '../evaluator/evaluator.js';
+import { DelegationChecker, type HoldingResolver, selectorContains } from '../evaluator/evaluator.js';
 import type { AccessGrant, AccessSelector } from '../contracts/access.js';
 import type { WritablePolicyRepository } from '../evaluator/policyRepository.js';
 
@@ -21,8 +21,12 @@ export interface EffectiveGrantEntry {
  * Not revoked, and the delegation chain holds now — the same chain check the evaluator runs, so a
  * grant below a revocation with `includeDelegated` is not listed as effective.
  */
-async function liveGrants(repository: Pick<WritablePolicyRepository, 'grantById'>, grants: AccessGrant[]): Promise<AccessGrant[]> {
-  const delegations = new DelegationChecker(repository, new Date().toISOString(), grants);
+async function liveGrants(
+  repository: Pick<WritablePolicyRepository, 'grantById'>,
+  grants: AccessGrant[],
+  holdings?: HoldingResolver,
+): Promise<AccessGrant[]> {
+  const delegations = new DelegationChecker(repository, new Date().toISOString(), grants, holdings);
   const live: AccessGrant[] = [];
   for (const grant of grants) {
     if (!grant.revocation && (await delegations.check(grant)).holds) live.push(grant);
@@ -33,9 +37,9 @@ async function liveGrants(repository: Pick<WritablePolicyRepository, 'grantById'
 /** Everything the actor effectively holds (revoked grants excluded). */
 export async function effectiveAccessForActor(
   repository: WritablePolicyRepository,
-  input: { actorWebId: string; membershipIds: string[] },
+  input: { actorWebId: string; membershipIds: string[]; holdings?: HoldingResolver },
 ): Promise<EffectiveGrantEntry[]> {
-  const grants = await liveGrants(repository, await repository.grantsForActor(input.actorWebId, input.membershipIds));
+  const grants = await liveGrants(repository, await repository.grantsForActor(input.actorWebId, input.membershipIds), input.holdings);
   const memberships = new Set(input.membershipIds);
   return grants
     .map((grant) => ({
@@ -56,8 +60,9 @@ export interface TargetSubjectEntry {
 export async function subjectsForTarget(
   repository: WritablePolicyRepository,
   target: AccessSelector,
+  options: { holdings?: HoldingResolver } = {},
 ): Promise<TargetSubjectEntry[]> {
-  const grants = await liveGrants(repository, await repository.allGrants());
+  const grants = await liveGrants(repository, await repository.allGrants(), options.holdings);
   const entries: TargetSubjectEntry[] = [];
   for (const grant of grants) {
     const exact = JSON.stringify(grant.target) === JSON.stringify(target);

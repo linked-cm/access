@@ -50,6 +50,7 @@ function grant(level: string, parent?: string, depth = 0, overrides: Partial<Acc
     id: id(level),
     effect: 'permit',
     assignee: holder(level),
+    assigneeKind: 'person',
     actions: ['documents.read'],
     target: { kind: 'project', projectId: PROJECT },
     conditions: [],

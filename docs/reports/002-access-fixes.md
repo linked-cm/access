@@ -1,5 +1,5 @@
 ---
-summary: "@linked.cm/access 0.2.0 → 0.3.0: delegated grants stand on their own but an ended grant mints nothing, the whole chain binds (effect, bounds, conditions, exact depth, smallest maxDepth), includeDelegated voids the chain, a revocation is final, and LinkedPolicyRepository writes are one conditional update that keeps links."
+summary: "@linked.cm/access 0.2.0 → 0.3.0: delegated grants stand on their own but an ended grant mints nothing and only the parent's holder (by assigneeKind, via the app's holding resolver) may derive, the whole chain binds (effect, bounds, conditions, exact depth, smallest maxDepth), includeDelegated voids the chain, a revocation is final, and LinkedPolicyRepository writes are one conditional update that keeps links."
 packages: ["@linked.cm/access"]
 ---
 
@@ -143,10 +143,8 @@ $ npm pack --dry-run       total files: 78, package size: 64.9 kB             [e
 
 ### Deviations and open items
 
-- **Not done: "grantedBy must be the parent's holder".** The package cannot tell a WebID from a
-  membership IRI, and it has no membership→person resolution. The evaluator sees only the requester's
-  memberships. The options are in the backlog, for an owner decision. Until then, who wrote a derived
-  grant is up to the host's `put()` caller. Timing, effect, bounds, conditions and depth are enforced.
+- **The holder check is done (see the addendum below).** The first pass of this PR could not check it,
+  and it went to the owner.
 - **SPARQL paths that stay two requests:** put plus the version bump, and the hard-delete check plus
   the delete. The DSL writes one shape per request and cannot test liveness (it lives in the payload)
   in a delete. Both are one transaction on a transactional store. Backlog, with options.
@@ -159,13 +157,78 @@ $ npm pack --dry-run       total files: 78, package size: 64.9 kB             [e
 ### Follow-ups
 
 In `docs/backlog/002-access-fixes-follow-ups.md`:
-- holder check (open);
+- holdings stored by the package, holdings backed by credentials, a `delegate` action, the requester
+  side, a Logos mapping;
 - management by position;
 - the two-request SPARQL paths;
 - unconditional new-id writes;
 - edges stripped under 0.2.0;
 - unattributed widening;
 - views and validity windows.
+
+### Addendum: the holder check
+
+A derived grant now counts only if `provenance.grantedBy` **held its parent** at `grantedAt`. `put()`
+also requires it by the repository's clock. This follows the owner's decisions on plan 003
+(`docs/plans/003-role-holding.md`).
+
+- **`assigneeKind`** (`person` | `membership` | `role` | `post` | `group`) is new on `AccessGrant`.
+  `put()` refuses a new grant without it, and `ApplyTemplateInput` requires it.
+  - `person`: the delegator must be the assignee, and no resolver is needed.
+  - `membership`, `role`, `post`, `group`: the delegator must hold the membership, a membership in the
+    role, the post, or a membership in the group, as the app's records show.
+  - Grants written before the field existed count if `grantedBy` is the assignee, or through any matching
+    record.
+- **Holdings come from the app.** A host registers a `HoldingResolver` on the evaluator (4th constructor
+  argument, `{ holdings }`), on the repositories (`{ holdings }`) and on the views. It returns `Holding`
+  records: holder, membership or post, organization, role, interval, issuer, `selfAssigned`, revocation.
+  - Records are trusted as the app's word; their issuer is not verified. Who may assign a role, post or
+    membership is the app's concern (`grants.manage` on that instance).
+  - The package checks each record's window and revocation against the child's `grantedAt`.
+  - Answers are memoized per evaluation.
+  - No vocabulary term, stored record or `@_linked/org` dependency is added.
+- **Fail closed, and say why.** `AccessDecision.delegations` lists each derived grant that matched, with
+  `holds`, `reason` (`chain` | `not-holder` | `no-holding-resolver` | `holding-resolver-failed`) and
+  `selfAssigned`. A missing or failing resolver also appears in `unresolvedConditions` as `holdings`.
+- **Self-assigned holdings count, and are flagged.** The delegation right is the parent's `delegable` with
+  attenuation, which a holding cannot replace. The contract has no `delegate` action (Create Now's model §6
+  lists one), so the package checks none. Adding one is a vocabulary decision, so it is in the backlog, not
+  added here.
+- **Roles and posts are targeted** with the `instance` selector: the app's `projectId`, and the
+  per-organization role or post IRI. Never target a shared cross-organization role node. This is documented
+  in the contract and the README.
+- **Docs.** The contract's comments and a new README "Delegation" section state the rule:
+  - derived grants stand on their own;
+  - `includeDelegated` cascades;
+  - an ended parent mints nothing;
+  - the holder is checked by kind through the resolver;
+  - the validity bound is checked at creation and does not void a grant later.
+
+**Tests.**
+- `src/evaluator/holderCheck.test.ts`, 37 tests:
+  - for each of membership, role, post and group: a holding in force / ended before `grantedAt` / ended
+    after it (still valid) / started after it / revoked before it / missing;
+  - person without a resolver;
+  - wrong-kind records, and another person's records;
+  - no resolver, and a resolver error;
+  - one resolver call per evaluation;
+  - self-assigned with a non-delegable parent (refused) and with a delegable one (allowed, flagged);
+  - grants without a kind;
+  - `put()`: kind missing, holder not in force by the clock, no resolver, and the Linked repository.
+- Before the fix, 36 of 36 failed. After it, 37 pass.
+- Fixtures in the existing suites gained `assigneeKind`, and two fixtures were corrected so the delegator
+  is the parent's holder. The "B left the position" test now uses a membership-held parent with a
+  holding that ended after C was given, and shows C fails closed without the resolver.
+
+**Gate:**
+
+```
+$ npm run typecheck        [exit 0, 1.3s]
+$ npm test                 Tests: 4 skipped, 148 passed, 152 total   [exit 0, 2.9s]
+$ npm run build            ✔ Build successful with warnings (the known @jest/globals warning)  [exit 0, 2.8s]
+$ npm pack --dry-run       total files: 78, package size: 73.1 kB    [exit 0, 0.3s]
+Fuseki 6.2.0 (throwaway container, own port): 4 passed, two runs
+```
 
 ## Details
 

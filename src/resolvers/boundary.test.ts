@@ -13,6 +13,7 @@ const grant: AccessGrant = {
   id: 'urn:grant:boundary', effect: 'permit', assignee: actor, actions: ['data.read'],
   target: { kind: 'project', projectId: PROJECT },
   conditions: [{ kind: 'resolver', resolver: 'boundary', config: { within: FOLDER, via: ['https://x/inFolder'] } }],
+  assigneeKind: 'person',
   provenance: { grantedBy: 'urn:owner', grantedAt: '2026-08-01T00:00:00.000Z' }, policyVersion: 1,
 };
 
