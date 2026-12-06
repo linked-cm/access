@@ -19,7 +19,9 @@
 import { DeleteBuilder } from '@_linked/core/queries/DeleteBuilder';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
 import { type AccessGrant } from '../contracts/access.js';
-import { PolicyReadError, type WritablePolicyRepository } from '../evaluator/policyRepository.js';
+import {
+  DelegatedGrantsError, liveDelegatedGrantIds, PolicyReadError, type WritablePolicyRepository,
+} from '../evaluator/policyRepository.js';
 import { AccessGrantEntity, PolicyRegistryEntity } from '../shapes/AccessGrantEntity.js';
 import { grantFromPayload, grantToValues } from './grantMapping.js';
 
@@ -44,6 +46,10 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
   async revoke(grantId: string): Promise<void> {
     const existing = await this.grantById(grantId);
     if (!existing) return;
+    // Children are found from payloads (the source of truth), not the derivedFromGrant edge,
+    // which puts before 0.3.0 could strip.
+    const live = liveDelegatedGrantIds(grantId, await this.allGrants());
+    if (live.length > 0) throw new DelegatedGrantsError(grantId, live);
     await (DeleteBuilder.from(AccessGrantEntity, { id: grantId }) as unknown as ExecTarget).exec(this.ds);
     await this.bumpVersion();
   }

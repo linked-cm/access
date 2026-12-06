@@ -17,6 +17,7 @@ import {
   AccessContractError,
   canonicalSelector,
   type AccessGrant,
+  type AccessRevocation,
   type AccessSelector,
   type ActionName,
 } from '../contracts/access.js';
@@ -171,15 +172,24 @@ export async function applyTemplate(
 /**
  * T9c task 5 — revoke as a timestamped EVENT: the grant stays in the store
  * with `revocation` set (history keeps who/when) and stops evaluating.
+ *
+ * Grants derived from it keep evaluating, bounded by its record, unless the
+ * revocation says `includeDelegated: true`: then every grant below it, at any
+ * depth, is void. Revoking an already revoked grant changes nothing, except
+ * that `includeDelegated` widens a plain revocation (keeping its who/when).
  */
 export async function revokeGrantAsEvent(
   repository: WritablePolicyRepository,
   grantId: string,
-  revocation: { revokedBy: string; revokedAt: string },
+  revocation: AccessRevocation,
 ): Promise<AccessGrant | undefined> {
   const grant = await repository.grantById(grantId);
-  if (!grant || grant.revocation) return grant;
-  const revoked: AccessGrant = { ...grant, revocation };
+  if (!grant) return undefined;
+  if (grant.revocation && (grant.revocation.includeDelegated || !revocation.includeDelegated)) return grant;
+  const recorded: AccessRevocation = grant.revocation
+    ? { ...grant.revocation, includeDelegated: true }
+    : { revokedBy: revocation.revokedBy, revokedAt: revocation.revokedAt, ...(revocation.includeDelegated ? { includeDelegated: true } : {}) };
+  const revoked: AccessGrant = { ...grant, revocation: recorded };
   await repository.put(revoked);
   return revoked;
 }

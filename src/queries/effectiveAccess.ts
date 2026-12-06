@@ -7,7 +7,7 @@
  * membership carried it) and revoked grants are excluded from effective
  * access but remain available to history views via `allGrants`.
  */
-import { selectorContains } from '../evaluator/evaluator.js';
+import { delegationHolds, selectorContains } from '../evaluator/evaluator.js';
 import type { AccessGrant, AccessSelector } from '../contracts/access.js';
 import type { WritablePolicyRepository } from '../evaluator/policyRepository.js';
 
@@ -17,15 +17,27 @@ export interface EffectiveGrantEntry {
   path: { via: 'direct' } | { via: 'membership'; membershipId: string };
 }
 
+/**
+ * Not revoked, and the delegation chain holds now — the same chain check the evaluator runs, so a
+ * grant below a revocation with `includeDelegated` is not listed as effective.
+ */
+async function liveGrants(repository: Pick<WritablePolicyRepository, 'grantById'>, grants: AccessGrant[]): Promise<AccessGrant[]> {
+  const now = new Date().toISOString();
+  const live: AccessGrant[] = [];
+  for (const grant of grants) {
+    if (!grant.revocation && (await delegationHolds(repository, grant, now))) live.push(grant);
+  }
+  return live;
+}
+
 /** Everything the actor effectively holds (revoked grants excluded). */
 export async function effectiveAccessForActor(
   repository: WritablePolicyRepository,
   input: { actorWebId: string; membershipIds: string[] },
 ): Promise<EffectiveGrantEntry[]> {
-  const grants = await repository.grantsForActor(input.actorWebId, input.membershipIds);
+  const grants = await liveGrants(repository, await repository.grantsForActor(input.actorWebId, input.membershipIds));
   const memberships = new Set(input.membershipIds);
   return grants
-    .filter((grant) => !grant.revocation)
     .map((grant) => ({
       grant,
       path: grant.assignee === input.actorWebId
@@ -45,10 +57,9 @@ export async function subjectsForTarget(
   repository: WritablePolicyRepository,
   target: AccessSelector,
 ): Promise<TargetSubjectEntry[]> {
-  const grants = await repository.allGrants();
+  const grants = await liveGrants(repository, await repository.allGrants());
   const entries: TargetSubjectEntry[] = [];
   for (const grant of grants) {
-    if (grant.revocation) continue;
     const exact = JSON.stringify(grant.target) === JSON.stringify(target);
     if (exact) entries.push({ grant, reason: 'exact-target' });
     else if (selectorContains(grant.target, target)) entries.push({ grant, reason: 'containing-scope' });

@@ -13,9 +13,12 @@
  *     consult the registered resolver — an unregistered or failing resolver
  *     leaves the grant UNRESOLVED, which never permits and is recorded on the
  *     decision (the caller can see exactly what could not be checked).
- *  5. Enforce delegation attenuation against the PARENT at evaluation time:
- *     a derived grant wider than its parent's bounds (action, scope, validity,
- *     depth) contributes nothing, even if it was stored.
+ *  5. Enforce delegation at evaluation time, along the WHOLE chain up to the
+ *     root (`delegationHolds`): a derived grant wider than any link's bounds
+ *     (action, scope, validity, depth) contributes nothing, even if it was
+ *     stored; so does one below a revocation with `includeDelegated`. A parent
+ *     that merely ended (revoked, expired, its holder left the position) does
+ *     not void what it gave: its record still bounds it.
  *  6. Explicit deny wins: any surviving `prohibit` defeats every permit.
  */
 import {
@@ -76,7 +79,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       if (!withinValidity(grant, evaluatedAt)) continue;
       if (!grant.actions.includes(request.action)) continue;
       if (!selectorContains(grant.target, request.target)) continue;
-      if (!(await this.attenuationHolds(grant, evaluatedAt))) continue;
+      if (!(await delegationHolds(this.repository, grant, evaluatedAt))) continue;
 
       let satisfied = true;
       for (const condition of grant.conditions) {
@@ -129,21 +132,56 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       }
     }
   }
+}
 
-  /** Fail-closed attenuation: a derived grant must sit inside its parent. */
-  private async attenuationHolds(grant: AccessGrant, evaluatedAt: string): Promise<boolean> {
-    if (!grant.derivedFrom) return true;
-    const parent = await this.repository.grantById(grant.derivedFrom.grantId);
-    if (!parent?.delegation?.delegable || !parent.delegation.attenuation) return false;
-    const bounds = parent.delegation.attenuation;
-    if (grant.derivedFrom.depth > bounds.maxDepth) return false;
-    if (!grant.actions.every((action) => bounds.actions.includes(action))) return false;
-    if (!selectorContains(parent.target, grant.target)) return false;
-    // The child's validity may not OUTLIVE the parent's.
-    if (parent.validity?.until && (!grant.validity?.until || grant.validity.until > parent.validity.until)) return false;
-    if (!withinValidity(parent, evaluatedAt)) return false;
-    return true;
+/**
+ * Does a derived grant's delegation hold at `at`? Walks from the grant up to its root, fail-closed:
+ *
+ * - every link must sit inside its parent's RECORD — parent present, delegable with attenuation
+ *   bounds, child depth ≤ `maxDepth`, child actions ⊆ attenuation actions, parent target contains
+ *   child target, child `until` ≤ parent `until`, and not in force before the parent's `from`;
+ * - no ancestor may carry a revocation with `includeDelegated`;
+ * - the walk is bounded by the grant's stated depth (more links than it claims means the depth was
+ *   understated) and by a visited set (a cycle has no root, so no authority).
+ *
+ * A parent that is revoked without `includeDelegated`, or whose window has ended, does NOT void the
+ * child: the grant stands on its own. A grant that is not derived holds trivially.
+ */
+export async function delegationHolds(
+  repository: Pick<PolicyRepository, 'grantById'>,
+  grant: AccessGrant,
+  at: string,
+): Promise<boolean> {
+  if (!grant.derivedFrom) return true;
+  const seen = new Set([grant.id]);
+  let child = grant;
+  let links = 0;
+  while (child.derivedFrom) {
+    links += 1;
+    if (links > grant.derivedFrom.depth) return false;
+    const parentId = child.derivedFrom.grantId;
+    if (seen.has(parentId)) return false;
+    seen.add(parentId);
+    const parent = await repository.grantById(parentId);
+    if (!parent || !linkHolds(child, child.derivedFrom.depth, parent, at)) return false;
+    if (parent.revocation?.includeDelegated) return false;
+    child = parent;
   }
+  return true;
+}
+
+/** One link of a delegation chain: the child must sit inside the parent's record. */
+function linkHolds(child: AccessGrant, depth: number, parent: AccessGrant, at: string): boolean {
+  if (!parent.delegation?.delegable || !parent.delegation.attenuation) return false;
+  const bounds = parent.delegation.attenuation;
+  if (depth > bounds.maxDepth) return false;
+  if (!child.actions.every((action) => bounds.actions.includes(action))) return false;
+  if (!selectorContains(parent.target, child.target)) return false;
+  // The child's validity may not OUTLIVE the parent's…
+  if (parent.validity?.until && (!child.validity?.until || child.validity.until > parent.validity.until)) return false;
+  // …and nothing the parent gave is in force before the parent's own grant starts.
+  if (parent.validity?.from && at < parent.validity.from) return false;
+  return true;
 }
 
 function withinValidity(grant: AccessGrant, at: string): boolean {

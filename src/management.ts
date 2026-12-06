@@ -28,7 +28,8 @@ export interface AccessManagementApi {
   grantsForProject(input: { actorWebId: string; projectId: string }): Promise<AccessGrant[]>;
   previewTemplate(input: Omit<ApplyTemplateInput, 'grantedBy' | 'now' | 'policyVersion'> & { actorWebId: string }): Promise<TemplateChange[]>;
   applyTemplate(input: Omit<ApplyTemplateInput, 'grantedBy' | 'now' | 'policyVersion'> & { actorWebId: string }): Promise<TemplateChange[]>;
-  revokeGrant(input: { actorWebId: string; grantId: string; projectId: string }): Promise<AccessGrant | undefined>;
+  /** `includeDelegated` also voids every grant derived from it (see `AccessRevocation`). */
+  revokeGrant(input: { actorWebId: string; grantId: string; projectId: string; includeDelegated?: boolean }): Promise<AccessGrant | undefined>;
   /** subjectWebId omitted = the caller asks about THEMSELVES (always permitted). */
   effectiveForActor(input: { actorWebId: string; projectId: string; subjectWebId?: string }): Promise<EffectiveGrantEntry[]>;
   subjectsForTarget(input: { actorWebId: string; target: AccessSelector }): Promise<TargetSubjectEntry[]>;

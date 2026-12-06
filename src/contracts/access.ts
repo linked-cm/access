@@ -127,6 +127,13 @@ export interface AccessProvenance {
   assigneeLabel?: string;
 }
 
+export interface AccessRevocation {
+  revokedBy: string;
+  revokedAt: string;
+  /** Also void every grant derived from this one, transitively. Default: they stand on their own. */
+  includeDelegated?: boolean;
+}
+
 export interface AccessGrant {
   id: string;
   /** odrl:Permission (allow) or odrl:Prohibition (deny; deny wins on tie). */
@@ -147,10 +154,15 @@ export interface AccessGrant {
   derivedFrom?: { grantId: string; depth: number };
   /**
    * T9c: revocation is an EVENT, not a hard delete — the grant stays in the
-   * store (history keeps actor + time) but never evaluates again. Revoking a
-   * delegation parent kills the chain the same way expiry does.
+   * store (history keeps actor + time) but never evaluates again.
+   *
+   * Grants derived from it are NOT voided by default: they stand on their
+   * own, still bounded by this grant's record (a manager leaving a position
+   * does not strip what they gave people whose own position did not change).
+   * `includeDelegated: true` voids every grant derived from this one, at any
+   * depth — for compromise or misuse.
    */
-  revocation?: { revokedBy: string; revokedAt: string };
+  revocation?: AccessRevocation;
   /** Monotonic per policy dataset; part of every cache key and decision. */
   policyVersion: number;
 }
@@ -255,6 +267,9 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
   if (grant.revocation) {
     if (!grant.revocation.revokedBy || Number.isNaN(Date.parse(grant.revocation.revokedAt))) {
       throw new AccessContractError('grant.revocation requires revokedBy and an ISO revokedAt');
+    }
+    if (grant.revocation.includeDelegated !== undefined && typeof grant.revocation.includeDelegated !== 'boolean') {
+      throw new AccessContractError('grant.revocation.includeDelegated must be a boolean');
     }
   }
   if (grant.validity) {
