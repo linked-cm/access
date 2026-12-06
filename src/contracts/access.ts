@@ -228,7 +228,9 @@ export interface AccessGrant {
    * when its parent ends later, it keeps working (see `revocation`). After it is
    * created it may only NARROW (fewer actions, a narrower target, a shorter
    * window, more conditions, less delegation), whether or not its ancestors
-   * have ended.
+   * have ended. A derived grant that was already delegable when its parent
+   * ended keeps its own delegation right, within its own record, and can
+   * still grant onward.
    */
   derivedFrom?: { grantId: string; depth: number };
   /**

@@ -63,6 +63,8 @@ export type GrantWriteRefusal =
   | 'widening-refused'
   /** A change to an existing grant without `provenance.revisedBy`/`revisedAt`, or going back in time. */
   | 'revision-unattributed'
+  /** A `revisedAt` (or a new grant's `grantedAt`) beyond the repository's clock plus `CLOCK_SKEW_MS`. */
+  | 'revision-in-future'
   /** The grant kept changing under the write; nothing was written. */
   | 'conflict';
 
@@ -105,6 +107,9 @@ export function revocationAfter(grant: AccessGrant, revocation: AccessRevocation
 }
 
 const systemClock = () => new Date().toISOString();
+
+/** How far ahead of the repository's clock a write may date itself (clock skew between hosts). */
+export const CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 /** Has the grant ended at `now` — revoked, or outside its validity window? Unreadable dates: ended. */
 function endedAt(grant: AccessGrant, now: string): boolean {
@@ -210,6 +215,15 @@ export function grantWriteRefusal(
   const badDates = nonInstants(grant);
   if (badDates.length > 0) {
     return new GrantWriteError('invalid-instant', grant.id, `grant ${grant.id}: ${badDates.join(', ')} must be ISO instants with Z or an offset`);
+  }
+  // A write may not date itself in the future: one revision dated 2999 would lock the grant.
+  const latest = Date.parse(now) + CLOCK_SKEW_MS;
+  const futureDated = [
+    ...(grant.provenance.revisedAt !== undefined && grant.provenance.revisedAt !== existing?.provenance.revisedAt ? [['provenance.revisedAt', grant.provenance.revisedAt]] : []),
+    ...(!existing ? [['provenance.grantedAt', grant.provenance.grantedAt]] : []),
+  ].filter(([, value]) => !(Date.parse(value) <= latest));
+  if (futureDated.length > 0) {
+    return new GrantWriteError('revision-in-future', grant.id, `grant ${grant.id}: ${futureDated.map(([field]) => field).join(', ')} is later than the repository's clock`);
   }
   if (existing?.revocation) {
     return new GrantWriteError('revoked', grant.id, `grant ${grant.id} is revoked; a revocation is final, so write a new grant under a new id`);

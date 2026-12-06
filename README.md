@@ -40,7 +40,8 @@ along the whole chain, at every evaluation and when it is written:
   a failing one, or no covering record fails closed, and the decision says why (`delegations`,
   `unresolvedConditions`).
 - **A derived grant stands on its own.** When its parent is revoked, expires, or its holder leaves the
-  position, the grants it gave before that keep working. An ended grant mints nothing: a grant derived
+  position, the grants it gave before that keep working. One that was already delegable then keeps its own
+  delegation right, within its own record, and can still grant onward. An ended grant mints nothing: a grant derived
   after the parent ended never holds, and `put()` refuses one by the repository's clock.
 - **`includeDelegated` cascades.** `revokeGrantAsEvent(repo, id, { revokedBy, revokedAt, includeDelegated: true })`
   voids every grant below, at any depth. Use it for compromise or misuse.

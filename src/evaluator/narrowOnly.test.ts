@@ -159,8 +159,31 @@ for (const [name, make] of repositories) {
   });
 }
 
+for (const [name, make] of repositories) {
+  describe(`${name}: dates of a write are not in the future`, () => {
+    it('refuses a revisedAt beyond the repository clock (a 2999 date would lock the grant)', async () => {
+      now = '2026-08-05T00:00:00.000Z';
+      const repository = make();
+      await repository.put(parent());
+      const until = (day: string) => parent({ validity: { until: `2026-12-${day}T00:00:00.000Z` } });
+      expect(await code(() => repository.put(revised(until('01'), OWNER, '2999-01-01T00:00:00.000Z')))).toBe('revision-in-future');
+      // A little clock skew is fine.
+      await repository.put(revised(until('02'), OWNER, '2026-08-05T00:04:00.000Z'));
+      await repository.put(revised(until('03'), OWNER, '2026-08-05T00:04:30.000Z'));
+    });
+
+    it('refuses a new grant whose grantedAt is beyond the repository clock', async () => {
+      now = '2026-08-05T00:00:00.000Z';
+      const repository = make();
+      expect(await code(() => repository.put(parent({ provenance: { grantedBy: OWNER, grantedAt: '2999-01-01T00:00:00.000Z' } })))).toBe('revision-in-future');
+      await repository.put(parent({ provenance: { grantedBy: OWNER, grantedAt: '2026-08-05T00:04:00.000Z' } }));
+    });
+  });
+}
+
 describe('template re-application is attributed', () => {
   it('keeps who granted it and records who revised it', async () => {
+    now = '2026-09-01T00:00:00.000Z';
     const repository = new InMemoryPolicyRepository({ clock });
     const scope = { kind: 'project' as const, projectId: PROJECT };
     await applyTemplate(repository, { template: 'viewer', assignee: BOB, assigneeKind: 'person', scope, grantedBy: ALICE, now: '2026-08-01T00:00:00.000Z', policyVersion: 1 });

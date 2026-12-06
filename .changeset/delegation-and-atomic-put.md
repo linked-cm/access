@@ -58,6 +58,8 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
   - it changes an existing grant without **`provenance.revisedBy` and `provenance.revisedAt`** (new, optional
     on the contract; the host sets them from the authenticated actor), or `revisedAt` is earlier than the
     stored one (`'revision-unattributed'`). Template re-application sets them;
+  - its `revisedAt`, or a new grant's `grantedAt`, is more than 5 minutes past the repository's clock
+    (`'revision-in-future'`);
   - it is new and its id is named as a parent by other grants (`'id-in-use'`);
   - a date is not an ISO instant with `Z` or an offset (`'invalid-instant'`);
   - it is a new derived grant whose parent is not in force by the **repository's clock**, or whose chain

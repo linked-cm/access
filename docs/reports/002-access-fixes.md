@@ -327,6 +327,28 @@ $ npm pack --dry-run       total files: 78, package size: 79.8 kB    [exit 0, 0.
 Fuseki 6.2.0 (throwaway container, own port): 4 passed, two runs
 ```
 
+### Addendum: final review
+
+The final review found the change ship-ready and raised two lows. Both are closed.
+
+- **Future dates.** One revision dated 2999 would have locked a grant against every later revision.
+  `put()` now refuses a `revisedAt`, or a new grant's `grantedAt`, more than 5 minutes
+  (`CLOCK_SKEW_MS`) past the repository's clock, with `revision-in-future`. The 4 new tests (both
+  repositories) in `src/evaluator/narrowOnly.test.ts` failed before the fix and pass after.
+- **Docs.** The README and the contract comment now say that a derived grant that was already delegable
+  when its parent ended keeps its own delegation right, within its own record, and can still grant
+  onward.
+
+**Gate:**
+
+```
+$ npm run typecheck        [exit 0, 1.2s]
+$ npm test                 Tests: 4 skipped, 191 passed, 195 total   [exit 0, 2.4s]   (187 + 4)
+$ npm run build            ✔ Build successful with warnings (the known @jest/globals warning)  [exit 0, 2.1s]
+$ npm pack --dry-run       total files: 78, package size: 80.7 kB    [exit 0, 0.3s]
+Fuseki 6.2.0 (throwaway container, own port): 4 passed
+```
+
 ## Details
 
 - **Why the old put stripped links.** Core 3 compiles a typed delete by id to
