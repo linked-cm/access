@@ -1,6 +1,6 @@
 /** The T8 evaluator matrix — every case plan-029 names, deterministic. */
 import { describe, expect, it } from '@jest/globals';
-import type { AccessGrant, AccessRequest, PermissionContext } from '../contracts/access.js';
+import { type AccessGrant, type AccessRequest, type PermissionContext, serializeGrant } from '../contracts/access.js';
 import { AccessEvaluator } from './evaluator.js';
 import { InMemoryPolicyRepository } from './policyRepository.js';
 
@@ -27,9 +27,9 @@ const grant = (overrides: Partial<AccessGrant>): AccessGrant => ({
   ...overrides,
 });
 
+/** The grants as stored (restored without write checks): evaluation must hold up to any store. */
 function harness(grants: AccessGrant[], resolvers = {}) {
-  const repository = new InMemoryPolicyRepository();
-  for (const entry of grants) repository.put(entry);
+  const repository = InMemoryPolicyRepository.fromSnapshot({ policyVersion: 0, grants: grants.map(serializeGrant) });
   return new AccessEvaluator(repository, resolvers, () => NOW);
 }
 

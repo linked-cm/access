@@ -2,23 +2,27 @@
  * Delegation: who keeps access when a grant in the middle of a chain ends.
  *
  * A derived grant stands on its own. When B's grant ends (revoked, expired, or B left the position
- * it came with), the grants B gave (C, and D below it) stay valid: their holders changed nothing.
- * B's RECORD still bounds them (actions, target, depth, `until`), at every level of the chain.
- * Only a revocation that says so (`includeDelegated`) voids everything below it, for compromise or
- * misuse. A hard delete may not remove a record that live grants below it depend on.
+ * it came with), the grants B gave BEFORE that (C, and D below it) stay valid: their holders changed
+ * nothing. An ended grant never mints new ones. B's RECORD still bounds what B gave (actions,
+ * target, depth, `until`, conditions, effect), at every level of the chain. Only a revocation that
+ * says so (`includeDelegated`) voids everything below it, for compromise or misuse. A hard delete
+ * may not remove a record that live grants below it depend on.
  */
 import { describe, expect, it } from '@jest/globals';
 import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
-import type { AccessGrant, AccessRequest } from '../contracts/access.js';
-import { effectiveAccessForActor } from '../queries/effectiveAccess.js';
+import { type AccessGrant, type AccessRequest, serializeGrant } from '../contracts/access.js';
+import { effectiveAccessForActor, subjectsForTarget } from '../queries/effectiveAccess.js';
 import { LinkedPolicyRepository } from '../repository/linkedPolicyRepository.js';
 import { revokeGrantAsEvent } from '../templates/grantTemplates.js';
-import { AccessEvaluator } from './evaluator.js';
-import { DelegatedGrantsError, InMemoryPolicyRepository, type WritablePolicyRepository } from './policyRepository.js';
+import { AccessEvaluator, MAX_DELEGATION_DEPTH } from './evaluator.js';
+import {
+  DelegatedGrantsError, GrantWriteError, InMemoryPolicyRepository, type WritablePolicyRepository,
+} from './policyRepository.js';
 
 const PROJECT = 'https://create.now/data/workspace/acme/project/lego';
 const OTHER_PROJECT = 'https://create.now/data/workspace/acme/project/other';
 const NOW = '2026-08-19T12:00:00.000Z';
+const clock = () => NOW;
 const OWNER = 'https://webid.example/owner';
 const PLAIN = { revokedBy: OWNER, revokedAt: '2026-08-18T00:00:00.000Z' };
 const CASCADE = { ...PLAIN, includeDelegated: true };
@@ -53,27 +57,36 @@ const chain = (overrides: Partial<Record<(typeof LEVELS)[number], Partial<Access
   grant('d', 'c', 3, overrides.d),
 ];
 
+/** Grants written through put(), with the repository's clock at NOW. */
 function repositoryWith(grants: AccessGrant[]): InMemoryPolicyRepository {
-  const repository = new InMemoryPolicyRepository();
+  const repository = new InMemoryPolicyRepository({ clock });
   for (const entry of grants) repository.put(entry);
   return repository;
 }
 
-const readRequest = (level: Level, memberships: AccessRequest['context']['memberships'] = []): AccessRequest => ({
+/** Grants as they may sit in a store (older writers, other tools): loaded without write checks. */
+function stored(grants: AccessGrant[], at = NOW): InMemoryPolicyRepository {
+  return InMemoryPolicyRepository.fromSnapshot({ policyVersion: 1, grants: grants.map(serializeGrant) }, { clock: () => at });
+}
+
+const readRequest = (level: Level, memberships: AccessRequest['context']['memberships'] = [], target = PROJECT): AccessRequest => ({
   context: { actorWebId: holder(level), memberships, capabilityActivations: [] },
   action: 'documents.read',
-  target: { kind: 'project', projectId: PROJECT },
+  target: { kind: 'project', projectId: target },
 });
 
 /** Which holders may read, by level. */
-async function access(repository: WritablePolicyRepository, levels: readonly Level[] = LEVELS, at = NOW) {
-  const evaluator = new AccessEvaluator(repository, {}, () => at);
+async function access(repository: WritablePolicyRepository, levels: readonly Level[] = LEVELS, at = NOW, resolvers = {}) {
+  const evaluator = new AccessEvaluator(repository, resolvers, () => at);
   const result: Record<string, boolean> = {};
   for (const level of levels) result[level] = (await evaluator.evaluate(readRequest(level))).allowed;
   return result;
 }
 
 const ALL = { a: true, b: true, c: true, d: true };
+
+/** Run a write and answer what it threw (or undefined), for sync and async repositories alike. */
+const thrown = (write: () => unknown) => Promise.resolve().then(write).then(() => undefined, (caught: unknown) => caught);
 
 describe('a derived grant stands on its own', () => {
   it('an intact chain permits every level', async () => {
@@ -102,33 +115,133 @@ describe('a derived grant stands on its own', () => {
     const repository = repositoryWith(chain({ b: { validity: { until } }, c: { validity: { until } }, d: { validity: { until } } }));
     expect(await access(repository, LEVELS, NOW)).toEqual(ALL);
     expect(await access(repository, LEVELS, until)).toEqual({ a: true, b: false, c: false, d: false });
-    // A child that tried to outlive B's record is refused even while B is valid.
+    // A child that tried to outlive B's record is refused when written, and void if stored anyway.
     const outliving = grant('e', 'b', 2, { validity: { until: '2026-10-01T00:00:00.000Z' } });
-    repository.put(outliving);
-    expect(await access(repository, ['e'], NOW)).toEqual({ e: false });
+    expect(await thrown(() => repository.put(outliving))).toBeInstanceOf(GrantWriteError);
+    const withOutliving = stored([...chain({ b: { validity: { until } } }), outliving]);
+    expect(await access(withOutliving, ['e'], NOW)).toEqual({ e: false });
   });
 
   it('nothing B gave is in force before B\'s own grant starts', async () => {
-    const repository = repositoryWith(chain({ b: { validity: { from: '2026-09-01T00:00:00.000Z' } } }));
+    const repository = stored(chain({ b: { validity: { from: '2026-09-01T00:00:00.000Z' } } }));
     expect(await access(repository)).toEqual({ a: true, b: false, c: false, d: false });
   });
 
-  it('after B ends, B\'s record still bounds what B gave', async () => {
-    const repository = repositoryWith(chain());
-    await revokeGrantAsEvent(repository, id('b'), PLAIN);
-    repository.put(grant('wider-action', 'b', 2, { actions: ['documents.read', 'documents.commit'] }));
-    repository.put(grant('wider-target', 'b', 2, { target: { kind: 'project', projectId: OTHER_PROJECT } }));
-    repository.put(grant('within', 'b', 2));
-    const shallow = repositoryWith([
-      grant('a', undefined, 0, { delegation: { delegable: true, attenuation: { actions: ['documents.read'], maxDepth: 1 } } }),
-      grant('b', 'a', 2),
+  it('after B ends, B\'s record still bounds what B gave before it ended', async () => {
+    const repository = stored([
+      ...chain({ b: { revocation: PLAIN } }),
+      grant('wider-action', 'b', 2, { actions: ['documents.read', 'documents.commit'] }),
+      grant('wider-target', 'b', 2, { target: { kind: 'project', projectId: OTHER_PROJECT } }),
+      grant('within', 'b', 2),
     ]);
     expect(await access(repository, ['c', 'd', 'wider-action', 'within'])).toEqual({ c: true, d: true, 'wider-action': false, within: true });
-    const otherTarget = await new AccessEvaluator(repository, {}, () => NOW).evaluate({
-      ...readRequest('wider-target'), target: { kind: 'project', projectId: OTHER_PROJECT },
-    });
+    const otherTarget = await new AccessEvaluator(repository, {}, () => NOW).evaluate(readRequest('wider-target', [], OTHER_PROJECT));
     expect(otherTarget.allowed).toBe(false);
-    expect(await access(shallow, ['b'])).toEqual({ b: false });
+  });
+});
+
+describe('an ended grant mints nothing', () => {
+  it('a grant derived after its parent was revoked is void, one derived before keeps working', async () => {
+    const repository = stored([
+      ...chain({ b: { revocation: PLAIN } }),
+      grant('late', 'b', 2, { provenance: { grantedBy: holder('b'), grantedAt: '2026-08-18T00:00:00.000Z' } }),
+      grant('early', 'b', 2, { provenance: { grantedBy: holder('b'), grantedAt: '2026-08-17T23:59:59.999Z' } }),
+    ]);
+    expect(await access(repository, ['c', 'late', 'early'])).toEqual({ c: true, late: false, early: true });
+  });
+
+  it('a grant derived after its parent\'s until, or before its parent\'s from, is void', async () => {
+    const repository = stored([
+      grant('a'),
+      grant('b', 'a', 1, { validity: { from: '2026-08-10T00:00:00.000Z', until: '2026-12-01T00:00:00.000Z' } }),
+      grant('too-early', 'b', 2, { validity: { until: '2026-12-01T00:00:00.000Z' }, provenance: { grantedBy: holder('b'), grantedAt: '2026-08-05T00:00:00.000Z' } }),
+      grant('too-late', 'b', 2, { validity: { until: '2026-12-01T00:00:00.000Z' }, provenance: { grantedBy: holder('b'), grantedAt: '2026-12-01T00:00:00.000Z' } }),
+      grant('in-time', 'b', 2, { validity: { until: '2026-12-01T00:00:00.000Z' }, provenance: { grantedBy: holder('b'), grantedAt: '2026-08-11T00:00:00.000Z' } }),
+    ]);
+    expect(await access(repository, ['too-early', 'too-late', 'in-time'])).toEqual({ 'too-early': false, 'too-late': false, 'in-time': true });
+  });
+
+  it('put() refuses a new grant derived from a parent that has ended by the repository\'s clock', async () => {
+    const cases: Array<[string, Partial<AccessGrant>]> = [
+      ['revoked', { revocation: PLAIN }],
+      ['expired', { validity: { until: '2026-08-19T00:00:00.000Z' } }],
+      ['not started', { validity: { from: '2026-08-20T00:00:00.000Z' } }],
+    ];
+    for (const [label, b] of cases) {
+      const repository = stored([grant('a'), grant('b', 'a', 1, b)]);
+      // The caller's grantedAt says "before the end"; the repository's clock decides.
+      const child = grant('c', 'b', 2, { validity: { until: '2026-08-19T00:00:00.000Z' } });
+      const error = await thrown(() => repository.put(child));
+      expect({ label, error: (error as GrantWriteError)?.code }).toEqual({ label, error: 'delegation-invalid' });
+      expect(await repository.grantById(id('c'))).toBeUndefined();
+    }
+  });
+
+  it('a grant derived before its parent ended can still be narrowed', async () => {
+    const repository = repositoryWith(chain());
+    await revokeGrantAsEvent(repository, id('b'), PLAIN);
+    const narrowed = { ...grant('c', 'b', 2), validity: { until: '2026-08-30T00:00:00.000Z' } };
+    await repository.put(narrowed);
+    expect(await repository.grantById(id('c'))).toEqual(narrowed);
+  });
+});
+
+describe('a parent\'s conditions and effect bind what it gave', () => {
+  it('an unresolvable condition on the parent denies the unconditioned child', async () => {
+    const repository = stored([grant('a', undefined, 0, { conditions: [{ kind: 'resolver', resolver: 'vc', config: {} }] }), grant('b', 'a', 1)]);
+    const decision = await new AccessEvaluator(repository, {}, () => NOW).evaluate(readRequest('b'));
+    expect(decision.allowed).toBe(false);
+    expect(decision.unresolvedConditions).toEqual([{ grantId: id('b'), resolver: 'vc' }]);
+    expect(await access(repository, ['b'], NOW, { vc: async () => true })).toEqual({ b: true });
+    expect(await access(repository, ['b'], NOW, { vc: async () => false })).toEqual({ b: false });
+  });
+
+  it('the parent\'s scope and role conditions are checked against the child\'s request', async () => {
+    const repository = stored([
+      grant('a', undefined, 0, {
+        target: { kind: 'workspace', workspaceId: 'https://create.now/data/workspace/acme' },
+        conditions: [{ kind: 'scope', selector: { kind: 'project', projectId: PROJECT } }, { kind: 'role', role: 'admin' }],
+      }),
+      grant('b', 'a', 1, { target: { kind: 'workspace', workspaceId: 'https://create.now/data/workspace/acme' } }),
+    ]);
+    const evaluator = new AccessEvaluator(repository, {}, () => NOW);
+    const as = (role: string) => [{ id: 'urn:membership:b', role, scope: { kind: 'project' as const, projectId: PROJECT } }];
+    expect((await evaluator.evaluate(readRequest('b', as('admin')))).allowed).toBe(true);
+    expect((await evaluator.evaluate(readRequest('b', as('member')))).allowed).toBe(false);
+    expect((await evaluator.evaluate(readRequest('b', as('admin'), OTHER_PROJECT))).allowed).toBe(false);
+  });
+
+  it('only a permit can be a parent: a grant derived from a prohibit is void, and put() refuses it', async () => {
+    const prohibit = grant('a', undefined, 0, { effect: 'prohibit', assignee: 'urn:membership:somebody-else' });
+    expect(await access(stored([prohibit, grant('b', 'a', 1)]), ['b'])).toEqual({ b: false });
+    const repository = stored([prohibit]);
+    expect(((await thrown(() => repository.put(grant('b', 'a', 1)))) as GrantWriteError)?.code).toBe('delegation-invalid');
+  });
+});
+
+describe('depth', () => {
+  it('the smallest maxDepth above a grant binds it: a delegate cannot raise it', async () => {
+    const repository = stored(chain({
+      a: { delegation: { delegable: true, attenuation: { actions: ['documents.read'], maxDepth: 1 } } },
+      b: { delegation: { delegable: true, attenuation: { actions: ['documents.read'], maxDepth: 9 } } },
+    }));
+    expect(await access(repository)).toEqual({ a: true, b: true, c: false, d: false });
+  });
+
+  it('each depth must be its parent\'s plus one: gaps, negatives and fractions are void', async () => {
+    for (const depth of [4, 2, 0, -1, 2.5]) {
+      const repository = stored([...chain().slice(0, 3), grant('d', 'c', depth)]);
+      expect({ depth, d: (await access(repository, ['d'])).d }).toEqual({ depth, d: false });
+    }
+  });
+
+  it(`a chain deeper than ${MAX_DELEGATION_DEPTH} links is void`, async () => {
+    const bounds = { delegable: true, attenuation: { actions: ['documents.read' as const], maxDepth: 1000 } };
+    const levels = Array.from({ length: MAX_DELEGATION_DEPTH + 2 }, (_, level) =>
+      grant(`l${level}`, level > 0 ? `l${level - 1}` : undefined, level, { delegation: bounds }));
+    const repository = stored(levels);
+    const last = `l${MAX_DELEGATION_DEPTH + 1}`;
+    expect(await access(repository, [`l${MAX_DELEGATION_DEPTH}`, last])).toEqual({ [`l${MAX_DELEGATION_DEPTH}`]: true, [last]: false });
   });
 });
 
@@ -169,39 +282,73 @@ describe('revocation with includeDelegated', () => {
 describe('the whole chain is checked', () => {
   it('a link that breaks its parent\'s bounds voids every level below it', async () => {
     // C claims an action B may not hand on; D is derived from C.
-    const repository = repositoryWith(chain({ c: { actions: ['documents.read', 'documents.commit'] } }));
+    const repository = stored(chain({ c: { actions: ['documents.read', 'documents.commit'] } }));
     expect(await access(repository)).toEqual({ a: true, b: true, c: false, d: false });
-  });
-
-  it('a grant that understates its depth is void', async () => {
-    const repository = repositoryWith(chain({ d: { derivedFrom: { grantId: id('c'), depth: 1 } } }));
-    expect(await access(repository)).toEqual({ a: true, b: true, c: true, d: false });
   });
 
   it('a cycle has no root: it permits nobody and the walk terminates', async () => {
     // a → b → c → a
-    const repository = repositoryWith([grant('a', 'c', 3), grant('b', 'a', 1), grant('c', 'b', 2)]);
+    const repository = stored([grant('a', 'c', 3), grant('b', 'a', 1), grant('c', 'b', 2)]);
     expect(await access(repository, ['a', 'b', 'c'])).toEqual({ a: false, b: false, c: false });
   });
 
   it('a chain that leads into a cycle permits nobody, and a cascade on it terminates', async () => {
     // d → c → b → a → c
-    const repository = repositoryWith([grant('a', 'c', 9), grant('b', 'a', 9), grant('c', 'b', 9), grant('d', 'c', 9)]);
+    const repository = stored([grant('a', 'c', 9), grant('b', 'a', 9), grant('c', 'b', 9), grant('d', 'c', 9)]);
     expect(await access(repository)).toEqual({ a: false, b: false, c: false, d: false });
     await revokeGrantAsEvent(repository, id('b'), CASCADE);
     expect(await access(repository)).toEqual({ a: false, b: false, c: false, d: false });
   });
 
   it('a grant derived from itself permits nothing', async () => {
-    expect(await access(repositoryWith([grant('a', 'a', 1)]), ['a'])).toEqual({ a: false });
+    expect(await access(stored([grant('a', 'a', 1)]), ['a'])).toEqual({ a: false });
+  });
+});
+
+describe('cost', () => {
+  const LENGTH = 200;
+  const bounds = { delegable: true, attenuation: { actions: ['documents.read' as const], maxDepth: 1000 } };
+  // One holder for every level, so one evaluation sees all 200 grants as candidates.
+  const deep = Array.from({ length: LENGTH }, (_, level) =>
+    grant(`l${level}`, level > 0 ? `l${level - 1}` : undefined, level, { delegation: bounds, assignee: holder('everyone') }));
+
+  /** Counts the store reads by id. */
+  function counted() {
+    const repository = stored(deep);
+    let reads = 0;
+    const grantById = repository.grantById.bind(repository);
+    repository.grantById = async (grantId: string) => { reads += 1; return grantById(grantId); };
+    return { repository, reads: () => reads };
+  }
+
+  it(`one evaluation over a ${LENGTH}-link chain reads each grant at most once`, async () => {
+    const { repository, reads } = counted();
+    const decision = await new AccessEvaluator(repository, {}, () => NOW).evaluate(readRequest('everyone'));
+    expect(decision.allowed).toBe(true);
+    expect(decision.matchedGrantIds).toHaveLength(LENGTH);
+    expect(reads()).toBeLessThanOrEqual(LENGTH);
+  });
+
+  it(`one subjectsForTarget call over a ${LENGTH}-link chain reads each grant at most once`, async () => {
+    const { repository, reads } = counted();
+    expect(await subjectsForTarget(repository, { kind: 'project', projectId: PROJECT })).toHaveLength(LENGTH);
+    expect(reads()).toBeLessThanOrEqual(LENGTH);
   });
 });
 
 describe('hard delete never orphans live delegated grants', () => {
   const repositories: Array<[string, () => WritablePolicyRepository]> = [
-    ['in memory', () => new InMemoryPolicyRepository()],
-    ['linked', () => new LinkedPolicyRepository(new InMemoryDataset())],
+    ['in memory', () => new InMemoryPolicyRepository({ clock })],
+    ['linked', () => new LinkedPolicyRepository(new InMemoryDataset(), { clock })],
   ];
+
+  /** A repository over the same grants whose clock reads `at`. */
+  function laterView(repository: WritablePolicyRepository, at: string): WritablePolicyRepository {
+    if (repository instanceof InMemoryPolicyRepository) {
+      return InMemoryPolicyRepository.fromSnapshot({ policyVersion: 1, grants: repository.allGrants().map(serializeGrant) }, { clock: () => at });
+    }
+    return new LinkedPolicyRepository((repository as unknown as { ds: InMemoryDataset }).ds, { clock: () => at });
+  }
 
   for (const [name, make] of repositories) {
     it(`${name}: deleting B while C and D depend on it is refused and changes nothing`, async () => {
@@ -209,7 +356,7 @@ describe('hard delete never orphans live delegated grants', () => {
       for (const entry of chain()) await repository.put(entry);
       const version = await repository.policyVersion();
 
-      const error = await Promise.resolve().then(() => repository.revoke(id('b'))).then(() => undefined, (caught: unknown) => caught);
+      const error = await thrown(() => repository.revoke(id('b')));
 
       expect(error).toBeInstanceOf(DelegatedGrantsError);
       expect((error as DelegatedGrantsError).grantIds).toEqual([id('c'), id('d')]);
@@ -234,8 +381,20 @@ describe('hard delete never orphans live delegated grants', () => {
       const repository = make();
       for (const entry of chain()) await repository.put(entry);
       await revokeGrantAsEvent(repository, id('c'), PLAIN);
-      const error = await Promise.resolve().then(() => repository.revoke(id('b'))).then(() => undefined, (caught: unknown) => caught);
+      const error = await thrown(() => repository.revoke(id('b')));
       expect((error as DelegatedGrantsError).grantIds).toEqual([id('d')]);
+    });
+
+    it(`${name}: expired grants below are not live`, async () => {
+      const until = '2026-08-30T00:00:00.000Z';
+      const repository = make();
+      for (const entry of chain({ c: { validity: { until } }, d: { validity: { until } } })) await repository.put(entry);
+      expect(await thrown(() => repository.revoke(id('b')))).toBeInstanceOf(DelegatedGrantsError);
+
+      // The same store, seen later: by the repository's clock C and D have expired, so B deletes.
+      const later = laterView(repository, '2026-09-15T00:00:00.000Z');
+      await later.revoke(id('b'));
+      expect(await later.grantById(id('b'))).toBeUndefined();
     });
   }
 });

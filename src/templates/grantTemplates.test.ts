@@ -103,6 +103,26 @@ describe('grant templates (plan T9c matrix)', () => {
     expect(await repo.policyVersion()).toBe(versionAfter);
   });
 
+  it('re-applying after a revocation creates a new grant and leaves the revoked one as it was', async () => {
+    const repo = new InMemoryPolicyRepository();
+    await applyTemplate(repo, applyInput());
+    const first = templateGrantId(scope, REVIEWER);
+    const revoked = await revokeGrantAsEvent(repo, first, { revokedBy: ADMIN, revokedAt: NOW });
+
+    const changes = await applyTemplate(repo, applyInput());
+
+    expect(changes.map(({ kind }) => kind)).toEqual(['create']);
+    const second = changes[0].grant.id;
+    expect(second).not.toBe(first);
+    expect(await repo.grantById(first)).toEqual(revoked);
+    expect((await repo.grantById(second))?.revocation).toBeUndefined();
+
+    // Applying again replaces the new grant; it does not mint a third.
+    const again = await applyTemplate(repo, applyInput());
+    expect(again.map(({ kind, grant }) => [kind, grant.id])).toEqual([['replace', second]]);
+    expect((await repo.allGrants()).length).toBe(2);
+  });
+
   it('reapplication is deterministic — same ids, replace not duplicate', async () => {
     const repo = new InMemoryPolicyRepository();
     await applyTemplate(repo, applyInput());

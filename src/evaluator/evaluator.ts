@@ -14,11 +14,12 @@
  *     leaves the grant UNRESOLVED, which never permits and is recorded on the
  *     decision (the caller can see exactly what could not be checked).
  *  5. Enforce delegation at evaluation time, along the WHOLE chain up to the
- *     root (`delegationHolds`): a derived grant wider than any link's bounds
- *     (action, scope, validity, depth) contributes nothing, even if it was
- *     stored; so does one below a revocation with `includeDelegated`. A parent
- *     that merely ended (revoked, expired, its holder left the position) does
- *     not void what it gave: its record still bounds it.
+ *     root (`DelegationChecker`): a derived grant outside any link's bounds
+ *     (effect, action, scope, validity, depth, when it was granted) contributes
+ *     nothing, even if it was stored; so does one below a revocation with
+ *     `includeDelegated`. Every ancestor's conditions apply to the request too.
+ *     A parent that ended (revoked, expired, its holder left the position) does
+ *     not void what it gave BEFORE it ended: its record still bounds it.
  *  6. Explicit deny wins: any surviving `prohibit` defeats every permit.
  */
 import {
@@ -26,6 +27,9 @@ import {
   type AccessSelector, type AuthorizationEvaluationService, canonicalSelector,
 } from '../contracts/access.js';
 import type { PolicyRepository } from './policyRepository.js';
+
+/** The deepest a delegated grant can sit (links from its root), whatever the bounds say. */
+export const MAX_DELEGATION_DEPTH = 256;
 
 /** A condition resolver: true = satisfied, false = failed. Throw = unresolved. */
 export type ConditionResolver = (
@@ -72,6 +76,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
     const membershipIds = request.context.memberships.map(({ id }) => id);
     const candidates = await this.repository.grantsForActor(request.context.actorWebId, membershipIds);
 
+    const delegations = new DelegationChecker(this.repository, evaluatedAt, candidates);
     const matched: AccessGrant[] = [];
     const unresolvedConditions: AccessDecision['unresolvedConditions'] = [];
 
@@ -79,10 +84,12 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       if (!withinValidity(grant, evaluatedAt)) continue;
       if (!grant.actions.includes(request.action)) continue;
       if (!selectorContains(grant.target, request.target)) continue;
-      if (!(await delegationHolds(this.repository, grant, evaluatedAt))) continue;
+      const delegation = await delegations.check(grant);
+      if (!delegation.holds) continue;
 
+      // A delegate can only narrow: every ancestor's conditions bind the request as well.
       let satisfied = true;
-      for (const condition of grant.conditions) {
+      for (const condition of [...delegation.inherited, ...grant.conditions]) {
         const outcome = await this.evaluateCondition(condition, request);
         if (outcome.unresolved) {
           unresolvedConditions.push({ grantId: grant.id, resolver: outcome.unresolved });
@@ -134,54 +141,143 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
   }
 }
 
-/**
- * Does a derived grant's delegation hold at `at`? Walks from the grant up to its root, fail-closed:
- *
- * - every link must sit inside its parent's RECORD — parent present, delegable with attenuation
- *   bounds, child depth ≤ `maxDepth`, child actions ⊆ attenuation actions, parent target contains
- *   child target, child `until` ≤ parent `until`, and not in force before the parent's `from`;
- * - no ancestor may carry a revocation with `includeDelegated`;
- * - the walk is bounded by the grant's stated depth (more links than it claims means the depth was
- *   understated) and by a visited set (a cycle has no root, so no authority).
- *
- * A parent that is revoked without `includeDelegated`, or whose window has ended, does NOT void the
- * child: the grant stands on its own. A grant that is not derived holds trivially.
- */
-export async function delegationHolds(
-  repository: Pick<PolicyRepository, 'grantById'>,
-  grant: AccessGrant,
-  at: string,
-): Promise<boolean> {
-  if (!grant.derivedFrom) return true;
-  const seen = new Set([grant.id]);
-  let child = grant;
-  let links = 0;
-  while (child.derivedFrom) {
-    links += 1;
-    if (links > grant.derivedFrom.depth) return false;
-    const parentId = child.derivedFrom.grantId;
-    if (seen.has(parentId)) return false;
-    seen.add(parentId);
-    const parent = await repository.grantById(parentId);
-    if (!parent || !linkHolds(child, child.derivedFrom.depth, parent, at)) return false;
-    if (parent.revocation?.includeDelegated) return false;
-    child = parent;
-  }
-  return true;
+/** What a grant's delegation chain allows: whether it holds, and the conditions it inherits. */
+export interface DelegationVerdict {
+  holds: boolean;
+  /** Every ancestor's conditions, root first: the grant applies only where they all hold too. */
+  inherited: AccessCondition[];
 }
 
-/** One link of a delegation chain: the child must sit inside the parent's record. */
-function linkHolds(child: AccessGrant, depth: number, parent: AccessGrant, at: string): boolean {
+interface ChainState extends DelegationVerdict {
+  /** The grant's depth: 0 for a root, its parent's plus one below. */
+  depth: number;
+  /** The smallest `maxDepth` of every ancestor: the deepest a grant below may sit. */
+  depthCap: number;
+}
+
+const ROOT: ChainState = { holds: true, inherited: [], depth: 0, depthCap: Infinity };
+const BROKEN: ChainState = { holds: false, inherited: [], depth: -1, depthCap: 0 };
+
+/**
+ * The delegation verdict for `grant`, from grants `lookup` already has (pure, synchronous). Fail
+ * closed: a derived grant holds only when, at every link up to its root,
+ *
+ * - the parent is present, a `permit`, delegable with attenuation bounds, and not revoked with
+ *   `includeDelegated`;
+ * - the child sits inside the parent's record: actions ⊆ attenuation actions, parent target ⊇ child
+ *   target, child `until` ≤ parent `until`, not in force before the parent's `from`;
+ * - the child was granted while the parent was in force: `grantedAt` not before the parent's
+ *   `from`, and before its `until` and its revocation;
+ * - the depth is the parent's plus one, and no deeper than the smallest `maxDepth` above it
+ *   (a delegate cannot raise it) or {@link MAX_DELEGATION_DEPTH}.
+ *
+ * Depths strictly decrease towards the root, so every walk ends; a cycle can never satisfy them.
+ * A parent that ended without `includeDelegated` does not void what it gave before it ended.
+ */
+export function delegationVerdict(
+  grant: AccessGrant,
+  lookup: (grantId: string) => AccessGrant | undefined,
+  at: string,
+  memo: Map<string, ChainState> = new Map(),
+): DelegationVerdict {
+  const { holds, inherited } = chainState(grant, lookup, at, memo);
+  return { holds, inherited };
+}
+
+function chainState(grant: AccessGrant, lookup: (grantId: string) => AccessGrant | undefined, at: string, memo: Map<string, ChainState>): ChainState {
+  if (!grant.derivedFrom) return ROOT;
+  const known = memo.get(grant.id);
+  if (known) return known;
+  const state = linkState(grant, grant.derivedFrom, lookup, at, memo);
+  memo.set(grant.id, state);
+  return state;
+}
+
+function linkState(
+  grant: AccessGrant,
+  { grantId, depth }: { grantId: string; depth: number },
+  lookup: (grantId: string) => AccessGrant | undefined,
+  at: string,
+  memo: Map<string, ChainState>,
+): ChainState {
+  if (!Number.isInteger(depth) || depth < 1 || depth > MAX_DELEGATION_DEPTH || grantId === grant.id) return BROKEN;
+  const parent = lookup(grantId);
+  if (!parent) return BROKEN;
+  // Checked before walking further up, so the walk is never longer than `depth` links.
+  if (depth !== (parent.derivedFrom?.depth ?? 0) + 1) return BROKEN;
+  const above = chainState(parent, lookup, at, memo);
+  if (!above.holds || parent.revocation?.includeDelegated || !linkHolds(grant, parent, at)) return BROKEN;
+  const depthCap = Math.min(above.depthCap, parent.delegation!.attenuation!.maxDepth);
+  if (depth > depthCap) return BROKEN;
+  return { holds: true, inherited: [...above.inherited, ...parent.conditions], depth, depthCap };
+}
+
+/** One link: the child sits inside the parent's record, and was granted while the parent was in force. */
+function linkHolds(child: AccessGrant, parent: AccessGrant, at: string): boolean {
+  if (parent.effect !== 'permit') return false;
   if (!parent.delegation?.delegable || !parent.delegation.attenuation) return false;
   const bounds = parent.delegation.attenuation;
-  if (depth > bounds.maxDepth) return false;
   if (!child.actions.every((action) => bounds.actions.includes(action))) return false;
   if (!selectorContains(parent.target, child.target)) return false;
   // The child's validity may not OUTLIVE the parent's…
   if (parent.validity?.until && (!child.validity?.until || child.validity.until > parent.validity.until)) return false;
   // …and nothing the parent gave is in force before the parent's own grant starts.
   if (parent.validity?.from && at < parent.validity.from) return false;
+  // An ended grant mints nothing: the child was granted while the parent was in force.
+  const grantedAt = Date.parse(child.provenance.grantedAt);
+  if (Number.isNaN(grantedAt)) return false;
+  if (parent.validity?.from && grantedAt < Date.parse(parent.validity.from)) return false;
+  if (parent.validity?.until && grantedAt >= Date.parse(parent.validity.until)) return false;
+  if (parent.revocation && grantedAt >= Date.parse(parent.revocation.revokedAt)) return false;
   return true;
+}
+
+/**
+ * Checks delegation chains against a repository, reading each grant at most once per checker:
+ * make one per evaluation (or per view), so a call over N grants costs O(N) reads, not O(N²).
+ */
+export class DelegationChecker {
+  private readonly loaded = new Map<string, AccessGrant | undefined>();
+  private readonly memo = new Map<string, ChainState>();
+
+  constructor(
+    private readonly repository: Pick<PolicyRepository, 'grantById'>,
+    readonly at: string,
+    known: Iterable<AccessGrant> = [],
+  ) {
+    for (const grant of known) this.loaded.set(grant.id, grant);
+  }
+
+  /** The grant as this checker has read it (after `load`). */
+  lookup = (grantId: string): AccessGrant | undefined => this.loaded.get(grantId);
+
+  /** Read `grant`'s ancestors (each at most once). */
+  async load(grant: AccessGrant): Promise<void> {
+    let current: AccessGrant | undefined = grant;
+    for (let steps = 0; current?.derivedFrom && steps <= MAX_DELEGATION_DEPTH; steps += 1) {
+      const parentId: string = current.derivedFrom.grantId;
+      if (this.memo.has(parentId)) return;
+      if (!this.loaded.has(parentId)) this.loaded.set(parentId, await this.repository.grantById(parentId));
+      const parent = this.loaded.get(parentId);
+      if (!parent || (parent.derivedFrom?.depth ?? 0) !== current.derivedFrom.depth - 1) return;
+      current = parent;
+    }
+  }
+
+  async check(grant: AccessGrant): Promise<DelegationVerdict> {
+    if (!grant.derivedFrom) return ROOT;
+    await this.load(grant);
+    return delegationVerdict(grant, this.lookup, this.at, this.memo);
+  }
+}
+
+/** Does a grant's delegation chain hold at `at`? (One-off; use a `DelegationChecker` for many.) */
+export async function delegationHolds(
+  repository: Pick<PolicyRepository, 'grantById'>,
+  grant: AccessGrant,
+  at: string,
+): Promise<boolean> {
+  return (await new DelegationChecker(repository, at).check(grant)).holds;
 }
 
 function withinValidity(grant: AccessGrant, at: string): boolean {

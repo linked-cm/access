@@ -147,17 +147,21 @@ export interface AccessGrant {
   provenance: AccessProvenance;
   /**
    * Present on RE-GRANTED (delegated) grants: the parent grant and this grant's
-   * depth in the delegation chain (parent depth + 1). The evaluator enforces the
-   * parent's attenuation bounds at EVALUATION time, so a stored-but-overbroad
-   * delegation still never grants anything.
+   * depth in the delegation chain — exactly the parent's depth + 1 (a root has
+   * no `derivedFrom` and depth 0). Set once: it never changes after the grant
+   * is created. The evaluator enforces every ancestor's record at EVALUATION
+   * time (effect, attenuation, the smallest `maxDepth` above, conditions, and
+   * `provenance.grantedAt` falling while the parent was in force), so a
+   * stored-but-overbroad delegation still never grants anything.
    */
   derivedFrom?: { grantId: string; depth: number };
   /**
    * T9c: revocation is an EVENT, not a hard delete — the grant stays in the
    * store (history keeps actor + time) but never evaluates again.
    *
-   * Grants derived from it are NOT voided by default: they stand on their
-   * own, still bounded by this grant's record (a manager leaving a position
+   * Final: a revoked grant is never written again (re-grant under a new id).
+   * Grants derived from it BEFORE the revocation are NOT voided by default:
+   * they stand on their own, still bounded by this grant's record (a manager leaving a position
    * does not strip what they gave people whose own position did not change).
    * `includeDelegated: true` voids every grant derived from this one, at any
    * depth — for compromise or misuse.

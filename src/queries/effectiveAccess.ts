@@ -7,7 +7,7 @@
  * membership carried it) and revoked grants are excluded from effective
  * access but remain available to history views via `allGrants`.
  */
-import { delegationHolds, selectorContains } from '../evaluator/evaluator.js';
+import { DelegationChecker, selectorContains } from '../evaluator/evaluator.js';
 import type { AccessGrant, AccessSelector } from '../contracts/access.js';
 import type { WritablePolicyRepository } from '../evaluator/policyRepository.js';
 
@@ -22,10 +22,10 @@ export interface EffectiveGrantEntry {
  * grant below a revocation with `includeDelegated` is not listed as effective.
  */
 async function liveGrants(repository: Pick<WritablePolicyRepository, 'grantById'>, grants: AccessGrant[]): Promise<AccessGrant[]> {
-  const now = new Date().toISOString();
+  const delegations = new DelegationChecker(repository, new Date().toISOString(), grants);
   const live: AccessGrant[] = [];
   for (const grant of grants) {
-    if (!grant.revocation && (await delegationHolds(repository, grant, now))) live.push(grant);
+    if (!grant.revocation && (await delegations.check(grant)).holds) live.push(grant);
   }
   return live;
 }

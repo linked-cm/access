@@ -7,20 +7,34 @@
  * explicit FusekiStore in tests, the EG's store). The optional `ds` target
  * threads through every call, mirroring syncShapes' explicit-dataset pattern.
  *
- * A put is ONE upsert on the grant IRI: core compiles it to a single
- * `DELETE … INSERT … WHERE` over the grant's own properties, so the store never
- * holds the grant missing or doubled (a failed write changes nothing, a
- * concurrent put replaces it whole), and links that point AT the grant (a
- * derived grant's `derivedFromGrant`, any app node) are left alone. A typed
- * delete would remove those links with the node. Every mutation bumps the
- * per-dataset PolicyRegistry version — the monotonic number cache keys and
- * decisions carry.
+ * Writes. A grant is written in ONE update over its own properties (never a
+ * delete and a create: a typed delete also removes every link that points AT
+ * the grant, such as a derived grant's `derivedFromGrant`). Whether it may be
+ * written is decided from what is stored (`grantWriteRefusal`: a revoked grant
+ * is final, `derivedFrom` never changes, an ended parent mints nothing), and
+ * the write only lands if the grant is still what was read:
+ *
+ * - on a store that holds transactions (`supports: ['transactions']`), the
+ *   read, the write and the version bump run in one transaction, and a commit
+ *   that loses to another write is retried;
+ * - on any other store (SPARQL), an existing grant is replaced by one
+ *   `DELETE … INSERT … WHERE` whose WHERE pins the payload that was read, so a
+ *   concurrent write makes it match nothing; the repository reads back, and
+ *   retries if its write did not land. A new grant is one upsert.
+ *
+ * Either way a revocation recorded meanwhile is never overwritten, and a write
+ * that keeps losing fails with `GrantWriteError('conflict')`. Every mutation
+ * bumps the per-dataset PolicyRegistry version — the monotonic number cache
+ * keys and decisions carry.
  */
 import { DeleteBuilder } from '@_linked/core/queries/DeleteBuilder';
+import { inTransaction } from '@_linked/core/queries/transactionQuery';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
-import { type AccessGrant } from '../contracts/access.js';
+import { type AccessGrant, type AccessRevocation, serializeGrant } from '../contracts/access.js';
+import { DelegationChecker, MAX_DELEGATION_DEPTH } from '../evaluator/evaluator.js';
 import {
-  DelegatedGrantsError, liveDelegatedGrantIds, PolicyReadError, type WritablePolicyRepository,
+  DelegatedGrantsError, grantWriteRefusal, GrantWriteError, isLiveDelegation, PolicyReadError,
+  type PolicyRepositoryOptions, revocationAfter, type WritablePolicyRepository,
 } from '../evaluator/policyRepository.js';
 import { AccessGrantEntity, PolicyRegistryEntity } from '../shapes/AccessGrantEntity.js';
 import { grantFromPayload, grantToValues } from './grantMapping.js';
@@ -30,28 +44,176 @@ const REGISTRY_ID = 'https://data.create.now/access#registry';
 /** The optional stored properties: `undefined` deletes the old value in an upsert. */
 const CLEARED_OPTIONAL_VALUES = { validFrom: undefined, validUntil: undefined, derivedFromGrant: undefined };
 
-type ExecTarget = { exec: (target?: IDataset) => Promise<unknown> };
+/** How often a write that keeps losing to concurrent writes is retried before it gives up. */
+const WRITE_ATTEMPTS = 8;
+
+type ExecTarget = { exec: (target?: IDataset) => Promise<unknown>; toJSON(): unknown };
+
+/** A transaction id, or undefined to run outside one. */
+type Tx = string | undefined;
 
 export class LinkedPolicyRepository implements WritablePolicyRepository {
-  constructor(private readonly ds?: IDataset) {}
+  private readonly clock: () => string;
 
-  async put(grant: AccessGrant): Promise<void> {
-    // Every optional property is named, so a value the new grant no longer has is cleared:
-    // an upsert replaces only the properties it names.
-    const values = { ...CLEARED_OPTIONAL_VALUES, ...grantToValues(grant) }; // validates via serializeGrant
-    await (AccessGrantEntity.upsert(values as never).for(grant.id) as unknown as ExecTarget).exec(this.ds);
-    await this.bumpVersion();
+  constructor(private readonly ds?: IDataset, options: PolicyRepositoryOptions = {}) {
+    this.clock = options.clock ?? (() => new Date().toISOString());
   }
 
-  async revoke(grantId: string): Promise<void> {
-    const existing = await this.grantById(grantId);
-    if (!existing) return;
-    // Children are found from payloads (the source of truth), not the derivedFromGrant edge,
-    // which puts before 0.3.0 could strip.
-    const live = liveDelegatedGrantIds(grantId, await this.allGrants());
-    if (live.length > 0) throw new DelegatedGrantsError(grantId, live);
-    await (DeleteBuilder.from(AccessGrantEntity, { id: grantId }) as unknown as ExecTarget).exec(this.ds);
-    await this.bumpVersion();
+  /**
+   * Upsert. Throws `GrantWriteError` (and writes nothing) when the grant is revoked, its
+   * `derivedFrom` would change, or it is a new derived grant its parent cannot hand on now.
+   */
+  async put(grant: AccessGrant): Promise<void> {
+    // Every optional property is named, so a value the new grant no longer has is cleared
+    // (an update replaces only the properties it names). Validates via serializeGrant.
+    const values = { ...CLEARED_OPTIONAL_VALUES, ...grantToValues(grant) };
+    await this.writeGrant(grant.id, async (existing) => {
+      const checker = new DelegationChecker(this, this.clock());
+      await checker.load(grant);
+      const refusal = grantWriteRefusal(grant, existing, checker.lookup, checker.at);
+      if (refusal) throw refusal;
+      return { values, payload: values.payload, result: undefined };
+    });
+  }
+
+  async revokeAsEvent(grantId: string, revocation: AccessRevocation): Promise<AccessGrant | undefined> {
+    return this.writeGrant(grantId, async (existing) => {
+      if (!existing) return { result: undefined };
+      const next = revocationAfter(existing, revocation);
+      if (!next) return { result: existing };
+      const revoked: AccessGrant = { ...existing, revocation: next };
+      const payload = serializeGrant(revoked);
+      // The revocation lives in the payload: that is the only property that changes.
+      return { values: { payload }, payload, result: revoked };
+    });
+  }
+
+  /**
+   * Read the grant, let `decide` say what to write (nothing, or `values` whose payload is
+   * `payload`), and write it only if the grant is still what was read. Retries a write that lost
+   * to a concurrent one; `decide` runs again on the fresh state each time.
+   */
+  private async writeGrant<R>(
+    grantId: string,
+    decide: (existing: AccessGrant | undefined) => Promise<{ values?: Record<string, unknown>; payload?: string; result: R }>,
+  ): Promise<R> {
+    const transactional = Boolean(this.ds?.supports?.includes('transactions') && this.ds.beginTransaction && this.ds.commit);
+    for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt += 1) {
+      if (transactional) {
+        const ds = this.ds!;
+        const tx = await ds.beginTransaction!();
+        try {
+          const raw = await this.readPayload(grantId, tx);
+          const { values, result } = await decide(raw ? grantFromPayload(raw) : undefined);
+          if (!values) {
+            await ds.rollback?.(tx);
+            return result;
+          }
+          await this.run(AccessGrantEntity.upsert(values as never).for(grantId) as unknown as ExecTarget, tx);
+          await this.bumpVersion(tx);
+          try {
+            await ds.commit!(tx);
+          } catch {
+            continue; // another write landed first: the transaction rolled back; read again
+          }
+          return result;
+        } catch (error) {
+          await ds.rollback?.(tx).catch(() => undefined);
+          throw error;
+        }
+      }
+
+      const raw = await this.readPayload(grantId);
+      const { values, payload, result } = await decide(raw ? grantFromPayload(raw) : undefined);
+      if (!values) return result;
+      const write = raw
+        ? AccessGrantEntity.update(values as never).where((item: any) => item.equals({ id: grantId }).and(item.payload.equals(raw)))
+        : AccessGrantEntity.upsert(values as never).for(grantId);
+      await this.run(write as unknown as ExecTarget);
+      if ((await this.readPayload(grantId)) !== payload) continue; // the grant changed under us
+      await this.bumpVersion();
+      return result;
+    }
+    throw new GrantWriteError('conflict', grantId, `grant ${grantId} kept changing during the write; nothing was written`);
+  }
+
+  /**
+   * Hard delete; answers whether it deleted. Throws `DelegatedGrantsError` (and deletes nothing)
+   * while live grants derived from it depend on its record. Reads only the grant's ancestors and
+   * descendants. On a transactional store the check and the delete are one transaction; on a
+   * SPARQL store they are two requests (see the backlog).
+   */
+  async revoke(grantId: string): Promise<boolean> {
+    const ds = this.ds;
+    const transactional = Boolean(ds?.supports?.includes('transactions') && ds.beginTransaction && ds.commit);
+    for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt += 1) {
+      const tx = transactional ? await ds!.beginTransaction!() : undefined;
+      try {
+        const raw = await this.readPayload(grantId, tx);
+        if (!raw) {
+          if (tx) await ds!.rollback?.(tx);
+          return false;
+        }
+        const live = await this.liveDescendants(grantFromPayload(raw), tx);
+        if (live.length > 0) throw new DelegatedGrantsError(grantId, live);
+        await this.run(DeleteBuilder.from(AccessGrantEntity, { id: grantId }) as unknown as ExecTarget, tx);
+        await this.bumpVersion(tx);
+      } catch (error) {
+        if (tx) await ds!.rollback?.(tx).catch(() => undefined);
+        throw error;
+      }
+      if (!tx) return true;
+      try {
+        await ds!.commit!(tx);
+        return true;
+      } catch {
+        continue; // another write landed first: check again
+      }
+    }
+    throw new GrantWriteError('conflict', grantId, `grant ${grantId} kept changing during the delete; nothing was deleted`);
+  }
+
+  /** As `liveDelegatedGrantIds`, reading only this grant's ancestors and descendants. */
+  private async liveDescendants(grant: AccessGrant, tx?: Tx): Promise<string[]> {
+    const now = this.clock();
+    const seenAbove = new Set<string>();
+    for (let current: AccessGrant | undefined = grant; current && !seenAbove.has(current.id) && seenAbove.size <= MAX_DELEGATION_DEPTH;) {
+      if (current.revocation?.includeDelegated) return [];
+      seenAbove.add(current.id);
+      const parentRaw: string | undefined = current.derivedFrom ? await this.readPayload(current.derivedFrom.grantId, tx) : undefined;
+      current = parentRaw ? grantFromPayload(parentRaw) : undefined;
+    }
+    const live: string[] = [];
+    const seen = new Set([grant.id]);
+    const queue = [grant.id];
+    while (queue.length > 0) {
+      for (const child of await this.childrenOf(queue.shift()!, tx)) {
+        if (seen.has(child.id)) continue;
+        seen.add(child.id);
+        if (child.revocation?.includeDelegated) continue;
+        if (isLiveDelegation(child, now)) live.push(child.id);
+        queue.push(child.id);
+      }
+    }
+    return live.sort();
+  }
+
+  /** The grants whose stored `derivedFromGrant` edge points at `grantId`. */
+  private async childrenOf(grantId: string, tx?: Tx): Promise<AccessGrant[]> {
+    const rows = (await this.run(AccessGrantEntity.select((item: any) => [item.payload])
+      .where((item: any) => item.derivedFromGrant.equals({ id: grantId })) as unknown as ExecTarget, tx)) as Array<{ payload?: string }>;
+    return (rows ?? []).filter((row) => row?.payload).map((row) => grantFromPayload(row.payload!));
+  }
+
+  private async readPayload(grantId: string, tx?: Tx): Promise<string | undefined> {
+    const rows = (await this.run(AccessGrantEntity.select((item: any) => [item.payload])
+      .where((item: any) => item.equals({ id: grantId })) as unknown as ExecTarget, tx)) as Array<{ payload?: string }>;
+    return rows?.[0]?.payload;
+  }
+
+  /** Run a query on this repository's dataset, inside the transaction `tx` when there is one. */
+  private run(query: ExecTarget, tx?: Tx): Promise<unknown> {
+    return (tx ? inTransaction(query, tx) : query).exec(this.ds);
   }
 
   async grantsForActor(actorWebId: string, membershipIds: string[]): Promise<AccessGrant[]> {
@@ -141,25 +303,25 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
     }
   }
 
-  private async readVersion(): Promise<number> {
-    const rows = (await (PolicyRegistryEntity.select((item: any) => [item.version])
-      .where((item: any) => item.equals({ id: REGISTRY_ID })) as unknown as ExecTarget)
-      .exec(this.ds)) as Array<{ version?: string }>;
+  private async readVersion(tx?: Tx): Promise<number> {
+    const rows = (await this.run(PolicyRegistryEntity.select((item: any) => [item.version])
+      .where((item: any) => item.equals({ id: REGISTRY_ID })) as unknown as ExecTarget, tx)) as Array<{ version?: string }>;
     const version = rows?.[0]?.version;
     return version ? Number(version) : 0;
   }
 
-  private async bumpVersion(): Promise<void> {
+  private async bumpVersion(tx?: Tx): Promise<void> {
     /**
      * STRICT here, deliberately. A read failure that degraded to 0 would make the next bump
      * write 1 and walk the counter backwards — and clients treat an unchanged-or-lower version
      * as "decisions cannot have changed", so they would serve stale permissions after a revoke.
      *
      * The write is one upsert, so there is no moment without a registry node (a failure between a
-     * delete and a create used to leave none, and the next read reported 0). Two writers that read
-     * the same version still both write version + 1: see the backlog.
+     * delete and a create used to leave none, and the next read reported 0). In a transaction it
+     * lands with the grant write or not at all. Without one, two writers that read the same version
+     * both write version + 1: see the backlog.
      */
-    const current = await this.readVersion();
-    await (PolicyRegistryEntity.upsert({ version: String(current + 1) } as never).for(REGISTRY_ID) as unknown as ExecTarget).exec(this.ds);
+    const current = await this.readVersion(tx);
+    await this.run(PolicyRegistryEntity.upsert({ version: String(current + 1) } as never).for(REGISTRY_ID) as unknown as ExecTarget, tx);
   }
 }
