@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { type AccessGrant, type AssigneeKind, type Holding, serializeGrant } from '../contracts/access.js';
+import { subjectsForTarget } from '../queries/effectiveAccess.js';
 import { AccessEvaluator, type HoldingResolver } from './evaluator.js';
 import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
 import { LinkedPolicyRepository } from '../repository/linkedPolicyRepository.js';
@@ -20,10 +21,10 @@ const NOW = '2026-08-19T12:00:00.000Z';
 const GRANTED_AT = '2026-08-10T00:00:00.000Z';
 const DELEGATOR = 'https://webid.example/delegator';
 const HELPER = 'https://webid.example/helper';
-const ORG = 'https://data.example/org/heal-the-bay';
-const MEMBERSHIP = 'https://data.example/membership/delegator-heal';
-const ROLE = 'https://data.example/org/heal-the-bay/role/manager';
-const POST = 'https://data.example/org/heal-the-bay/post/safeguarding-lead';
+const ORG = 'https://data.example/org/example-harbour-club';
+const MEMBERSHIP = 'https://data.example/membership/delegator-harbour';
+const ROLE = 'https://data.example/org/example-harbour-club/role/manager';
+const POST = 'https://data.example/org/example-harbour-club/post/safeguarding-lead';
 
 /** The parent's assignee for each kind. */
 const ASSIGNEE: Record<AssigneeKind, string> = { person: DELEGATOR, membership: MEMBERSHIP, role: ROLE, post: POST, group: ORG };
@@ -64,8 +65,8 @@ function holdingFor(kind: Exclude<AssigneeKind, 'person'>, interval: Holding['in
   const base = { holder: DELEGATOR, interval, issuedBy: 'https://webid.example/owner', issuedAt: interval.from, selfAssigned: false, ...extra };
   switch (kind) {
     case 'membership': return { kind: 'membership', held: MEMBERSHIP, organization: ORG, role: ROLE, ...base };
-    case 'role': return { kind: 'membership', held: 'https://data.example/membership/other', organization: ORG, role: ROLE, ...base };
-    case 'group': return { kind: 'membership', held: 'https://data.example/membership/another', organization: ORG, ...base };
+    case 'role': return { kind: 'role', held: ROLE, organization: ORG, ...base };
+    case 'group': return { kind: 'group', held: ORG, ...base };
     case 'post': return { kind: 'post', held: POST, organization: ORG, ...base };
   }
 }
@@ -117,10 +118,15 @@ describe('the holder check, by assigneeKind', () => {
     });
   }
 
-  it('a record of the wrong kind proves nothing: a membership in another role does not hold a role', async () => {
-    const wrong = holdingFor('membership', { from: '2026-08-01T00:00:00.000Z' }, { role: 'https://data.example/org/heal-the-bay/role/member' });
-    expect((await decide(parentFor('role'), resolverOf([wrong]))).allowed).toBe(false);
-    expect((await decide(parentFor('post'), resolverOf([holdingFor('membership', { from: '2026-08-01T00:00:00.000Z' })]))).allowed).toBe(false);
+  it('a record proves only its own kind and IRI', async () => {
+    const from = { from: '2026-08-01T00:00:00.000Z' };
+    // A membership whose role is R is not a record of holding R: the app answers role records for roles.
+    expect((await decide(parentFor('role'), resolverOf([holdingFor('membership', from)]))).allowed).toBe(false);
+    // Another role.
+    expect((await decide(parentFor('role'), resolverOf([holdingFor('role', from, { held: `${ORG}/role/member` })]))).allowed).toBe(false);
+    // The right IRI under the wrong kind.
+    expect((await decide(parentFor('post'), resolverOf([holdingFor('membership', from, { held: POST })]))).allowed).toBe(false);
+    expect((await decide(parentFor('group'), resolverOf([holdingFor('membership', from, { held: ORG })]))).allowed).toBe(false);
   });
 
   it('another person\'s holding proves nothing', async () => {
@@ -176,11 +182,51 @@ describe('self-assigned holdings', () => {
 });
 
 describe('grants written before assigneeKind', () => {
-  it('count if the delegator is the assignee, or if a holding shows they held it', async () => {
-    expect((await decide(parentFor(undefined, { assignee: DELEGATOR }))).allowed).toBe(true);
-    expect((await decide(parentFor(undefined), resolverOf([holdingFor('membership', { from: '2026-08-01T00:00:00.000Z' })]))).allowed).toBe(true);
-    expect((await decide(parentFor(undefined, { assignee: POST }), resolverOf([holdingFor('post', { from: '2026-08-01T00:00:00.000Z' })]))).allowed).toBe(true);
+  const from = { from: '2026-08-01T00:00:00.000Z' };
+
+  it('count if the delegator is the assignee, or a record holds exactly that IRI, and say so', async () => {
+    const self = await decide(parentFor(undefined, { assignee: DELEGATOR }));
+    expect(self.allowed).toBe(true);
+    expect(self.delegations).toEqual([{ grantId: child.id, holds: true, selfAssigned: false, legacy: true }]);
+    expect((await decide(parentFor(undefined), resolverOf([holdingFor('membership', from)]))).allowed).toBe(true);
+    expect((await decide(parentFor(undefined, { assignee: POST }), resolverOf([holdingFor('post', from)]))).allowed).toBe(true);
     expect((await decide(parentFor(undefined), resolverOf([]))).allowed).toBe(false);
+  });
+
+  it('a record that only mentions the assignee as its organization or role does not count', async () => {
+    const legacyGroup = parentFor(undefined, { assignee: ORG });
+    expect((await decide(legacyGroup, resolverOf([holdingFor('membership', from)]))).allowed).toBe(false);
+    expect((await decide(parentFor(undefined, { assignee: ROLE }), resolverOf([holdingFor('membership', from)]))).allowed).toBe(false);
+  });
+});
+
+describe('holding dates fail closed', () => {
+  const from = '2026-08-01T00:00:00.000Z';
+  const bad: Array<[string, Partial<Holding>]> = [
+    ['an unparseable until', { interval: { from, until: '01/02/2026x' } }],
+    ['an empty until', { interval: { from, until: '' } }],
+    ['an unparseable revokedAt', { revocation: { revokedBy: 'https://webid.example/owner', revokedAt: 'yesterday' } }],
+    ['an until without Z or offset', { interval: { from, until: '2026-12-01T00:00:00' } }],
+    ['a from without Z or offset', { interval: { from: '2026-08-01T00:00:00' } }],
+    ['no interval', { interval: undefined as never }],
+  ];
+  for (const [label, extra] of bad) {
+    it(`${label} does not hold, and evaluation does not throw`, async () => {
+      const decision = await decide(parentFor('membership'), resolverOf([holdingFor('membership', { from }, extra)]));
+      expect(decision.allowed).toBe(false);
+      expect(decision.delegations?.[0]?.reason).toBe('not-holder');
+    });
+  }
+});
+
+describe('the views use the repository\'s clock', () => {
+  it('subjectsForTarget judges a chain at the repository\'s time, not the wall clock', async () => {
+    // The parent starts on 1 September; by the repository's clock (19 August) nothing it gave is in force yet.
+    const later = parentFor('person', { assignee: DELEGATOR, validity: { from: '2026-09-01T00:00:00.000Z' } });
+    const early = { ...child, provenance: { grantedBy: DELEGATOR, grantedAt: '2026-09-02T00:00:00.000Z' } };
+    const repository = InMemoryPolicyRepository.fromSnapshot({ policyVersion: 1, grants: [later, early].map(serializeGrant) }, { clock: () => NOW });
+    const subjects = await subjectsForTarget(repository, { kind: 'project', projectId: PROJECT });
+    expect(subjects.map(({ grant }) => grant.id)).not.toContain(child.id);
   });
 });
 

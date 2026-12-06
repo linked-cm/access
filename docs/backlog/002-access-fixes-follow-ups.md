@@ -13,17 +13,17 @@ Found during [report 002](../reports/002-access-fixes.md). None blocks the relea
   `cnacl` terms. That adds the `@_linked/org` dependency, and the issuer check (`grants.manage` on the
   instance) would then be the package's.
 - [ ] **Holdings backed by verifiable credentials.** A holding proven by a credential, verified against its
-  issuer and status list, with the evidence and its expiry on the decision (Create Now's model §9). It would be
+  issuer and status list, with the evidence and its expiry on the decision. It would be
   one more resolver source; records from apps stay trusted as the app's word.
-- [ ] **A `delegate` action.** Create Now's model (§6) lists `delegate` as an action; this contract instead
+- [ ] **A `delegate` action.** Some access models list `delegate` as an action; this contract instead
   makes delegation a property of the parent (`delegation.delegable` + attenuation), which the holder check
   relies on. Adding `delegate` to the closed vocabulary (for example, required on the delegator's own grant)
   is an owner decision.
 - [ ] **Requester side.** The evaluator still takes the actor's memberships from the host
   (`PermissionContext.memberships`). Deriving them from holdings would give one source for both sides; it
   changes who resolves roles.
-- [ ] **A Logos mapping.** Role IRIs as `urn:` non-actors, and keeping membership graphs separate from
-  where they are written, for a cryptographic enforcement layer.
+- [ ] **A mapping for a future cryptographic store.** Role IRIs as `urn:` non-actors, and keeping
+  membership graphs separate from where they are written.
 - [ ] **Grants someone gave stay manageable by whoever holds the position next.** When B leaves a
   position, the grants B gave before then stay valid, but nobody inherits the right to manage them.
   Grants now say what their assignee is (`assigneeKind`), and a post's holders come from the app's
@@ -34,10 +34,12 @@ Found during [report 002](../reports/002-access-fixes.md). None blocks the relea
   failure between them leaves the grant written and the version unmoved, and two writers that read
   the same version both write N+1. Fixing it needs one multi-shape update (a raw SPARQL update or a
   core feature), or a version stored as a number with an atomic increment (a stored-format change).
-- [ ] **SPARQL: hard delete checks and deletes in two requests.** Liveness lives in the payload JSON
-  (revocation) and in `validUntil`, which one DSL delete cannot test. A grant derived between the
-  check and the delete is orphaned. It then evaluates as void, so it fails closed. On a transactional
-  store the check and the delete are one transaction.
+- [ ] **SPARQL: hard delete, and reuse of an id, check before they write.** `revoke()` reads the grant
+  (revoked?) and its descendants, then deletes, and `put()` of a new id reads whether other grants name
+  it as their parent, then writes. A DSL delete or upsert cannot carry those conditions. A grant derived
+  between the check and the delete is orphaned (it then evaluates as void, so it fails closed). On a
+  transactional store each is one transaction. Both read descendants through the `derivedFromGrant` edge,
+  which 0.2.0 puts could strip (see the next item).
 - [ ] **SPARQL: a brand-new grant id is written unconditionally.** An existing grant is
   compare-and-set on its payload. A new id is an upsert followed by a read-back. Two writers creating
   the same new id while a third revokes it in between could lose that revocation. Template ids make

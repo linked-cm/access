@@ -158,7 +158,7 @@ $ npm pack --dry-run       total files: 78, package size: 64.9 kB             [e
 
 In `docs/backlog/002-access-fixes-follow-ups.md`:
 - holdings stored by the package, holdings backed by credentials, a `delegate` action, the requester
-  side, a Logos mapping;
+  side, a mapping for a future cryptographic store;
 - management by position;
 - the two-request SPARQL paths;
 - unconditional new-id writes;
@@ -191,8 +191,8 @@ also requires it by the repository's clock. This follows the owner's decisions o
   `holds`, `reason` (`chain` | `not-holder` | `no-holding-resolver` | `holding-resolver-failed`) and
   `selfAssigned`. A missing or failing resolver also appears in `unresolvedConditions` as `holdings`.
 - **Self-assigned holdings count, and are flagged.** The delegation right is the parent's `delegable` with
-  attenuation, which a holding cannot replace. The contract has no `delegate` action (Create Now's model §6
-  lists one), so the package checks none. Adding one is a vocabulary decision, so it is in the backlog, not
+  attenuation, which a holding cannot replace. The contract has no `delegate` action (some access
+  models list one), so the package checks none. Adding one is a vocabulary decision, so it is in the backlog, not
   added here.
 - **Roles and posts are targeted** with the `instance` selector: the app's `projectId`, and the
   per-organization role or post IRI. Never target a shared cross-organization role node. This is documented
@@ -230,6 +230,60 @@ $ npm pack --dry-run       total files: 78, package size: 73.1 kB    [exit 0, 0.
 Fuseki 6.2.0 (throwaway container, own port): 4 passed, two runs
 ```
 
+### Addendum: re-review findings
+
+An independent re-review confirmed the earlier findings fixed, and found the following. Each fix is
+test-first, reusing the reviewer's probes. The new and changed tests were run against the previous
+head, and 29 of the 61 in the two suites failed: the new cases, plus existing holder cases whose
+records moved to the stricter kind matching. The offset-comparison test came from the reviewer's probe,
+which showed the old behaviour, and was added with the fix.
+
+- **High: a re-put of an existing derived grant skipped every delegation check.** For example, after the
+  parent was revoked, re-putting the child with a new `assignee` handed it to someone else. Now a grant's
+  `assignee`, `assigneeKind`, `provenance.grantedBy`, `provenance.grantedAt` and `derivedFrom` are fixed
+  once it exists. `put()` refuses a change with `GrantWriteError('immutable-changed')` (or
+  `'derivation-changed'`), and a different holder means a new grant, which goes through every check.
+  - A kind may be added to a grant that had none.
+  - Template re-application keeps the original `grantedBy`/`grantedAt`.
+  - The "cannot backdate `grantedAt`" claim above is corrected in Details to what is actually guaranteed.
+- **Medium: deleting a parent and re-creating its id revived a voided chain.**
+  - `revoke()` (hard delete) now removes only a grant that is neither revoked
+    (`GrantWriteError('revoked')`) nor anybody's parent (`DelegatedGrantsError` with every descendant,
+    live or void).
+  - `put()` refuses a new grant whose id other grants name as their parent (`'id-in-use'`).
+  - On a transactional store each check and write is one transaction. On SPARQL the check is a read
+    before the write, and descendants are found through `derivedFromGrant` edges (backlog).
+- **Low:**
+  - Holding dates fail closed: an unparseable or offset-less `from`, `until` or `revokedAt`, or no
+    interval, does not hold, and evaluation never throws on a malformed record.
+  - Grants written with dates that lack `Z` or an offset are refused (`'invalid-instant'`), and grant
+    dates compare as times, not strings, so a child cannot outlive its parent through an offset.
+  - Kind consistency: for a typed parent a record must be of the same kind and name exactly the
+    assignee. A parent without a kind accepts only `grantedBy === assignee` or a record naming exactly
+    the assignee, and the decision marks it `legacy`.
+  - README and changeset: hosts must set `grantedBy` from the authenticated actor, and decision records
+    are server-side.
+  - The views use the repository's `now()`.
+  - Internal references were removed from the docs, and the test fixtures use fictional names.
+
+**Tests:**
+- `src/evaluator/writeIntegrity.test.ts` (18, both repositories): re-targeting after the parent ended;
+  each fixed field; narrowing still allowed; revoked grants are not deleted or re-created; void
+  descendants block a delete; id reuse; offset-less dates; offset comparison.
+- `src/evaluator/holderCheck.test.ts`: kind/IRI matching, `legacy`, six malformed-date cases, the views'
+  clock.
+- Two existing hard-delete tests were rewritten to the stricter delete rule.
+
+**Gate:**
+
+```
+$ npm run typecheck        [exit 0, 1.4s]
+$ npm test                 Tests: 4 skipped, 172 passed, 176 total   [exit 0, 3.8s]
+$ npm run build            ✔ Build successful with warnings (the known @jest/globals warning)  [exit 0, 2.4s]
+$ npm pack --dry-run       total files: 78, package size: 76.3 kB    [exit 0, 0.3s]
+Fuseki 6.2.0 (throwaway container, own port): 4 passed, two runs
+```
+
 ## Details
 
 - **Why the old put stripped links.** Core 3 compiles a typed delete by id to
@@ -243,10 +297,14 @@ Fuseki 6.2.0 (throwaway container, own port): 4 passed, two runs
   `inTransaction(query, txId)`. A commit is refused when the store was written since the transaction
   began; the repository then retries from a fresh read. Without transactions (`SparqlDataset`) the
   conditional-update path is used.
-- **Why evaluation needs both the timing check and the write check.** The evaluation check compares
-  the child's stored `grantedAt` with the parent's end, so data written by any tool is judged.
-  `put()` checks the parent against the repository's clock, so a caller cannot backdate `grantedAt`
-  to mint from an ended parent.
+- **Why evaluation needs both the timing check and the write check, and what they guarantee.** The
+  evaluation check compares the child's stored `grantedAt` with the parent's end and the delegator's
+  holding, so data written by any tool is judged. `put()` checks a NEW derived grant's parent and holder by
+  the repository's clock. Together: through `put()`, no grant can be derived from a parent that has
+  already ended, or by someone who does not hold it at that moment, and `grantedAt`, `grantedBy`,
+  `assignee`, `assigneeKind` and `derivedFrom` cannot change afterwards. `grantedAt` is still the caller's
+  claim: a backdated or future-dated value is not rejected by itself, but it must also pass the
+  evaluation-time checks at that value.
 - **Cost.** `DelegationChecker` is seeded with the candidate grants, reads each missing ancestor once,
   and memoizes each grant's chain state (depth, smallest `maxDepth` above, inherited conditions).
   200 chained grants held by one actor: 0 extra reads, against 19,900 before.

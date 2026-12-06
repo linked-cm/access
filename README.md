@@ -44,6 +44,16 @@ along the whole chain, at every evaluation and when it is written:
   after the parent ended never holds, and `put()` refuses one by the repository's clock.
 - **`includeDelegated` cascades.** `revokeGrantAsEvent(repo, id, { revokedBy, revokedAt, includeDelegated: true })`
   voids every grant below, at any depth. Use it for compromise or misuse.
+- **Fixed once written.** A grant's `assignee`, `assigneeKind`, `provenance.grantedBy`,
+  `provenance.grantedAt` and `derivedFrom` never change: a re-put that changes them is refused, and a
+  different holder is a new grant. A revoked grant is final. A hard delete removes only a grant that is
+  neither revoked nor anybody's parent, and a new grant cannot take an id other grants name as their parent.
+  Dates are ISO instants with `Z` or an offset.
+
+**Hosts must set `provenance.grantedBy` from the authenticated actor**, never from client input: the
+package cannot tell a WebID from another IRI. **Decision records are server-side**: they name grants, holders
+and the reasons access failed (`delegations`, `unresolvedConditions`), so do not return them to clients
+unfiltered.
 
 Roles and posts are targeted with the `instance` selector: `projectId` is the app's project and `instanceIri` is
 the per-organization role or post IRI. Never target a role node shared across organizations.

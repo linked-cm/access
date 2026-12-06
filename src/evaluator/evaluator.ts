@@ -108,6 +108,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
           holds: delegation.holds,
           ...(delegation.reason ? { reason: delegation.reason } : {}),
           selfAssigned: delegation.selfAssigned,
+          ...(delegation.legacy ? { legacy: true } : {}),
         });
         // Not being able to check who held the parent is unresolved, not a denial on the merits.
         if (delegation.reason === 'no-holding-resolver' || delegation.reason === 'holding-resolver-failed') {
@@ -178,6 +179,8 @@ export interface DelegationVerdict {
   reason?: DelegationFailure;
   /** Some link rests on a holding its holder assigned to themselves. */
   selfAssigned: boolean;
+  /** Some link rests on a parent written before `assigneeKind`. */
+  legacy?: boolean;
   /** Every ancestor's conditions, root first: the grant applies only where they all hold too. */
   inherited: AccessCondition[];
 }
@@ -196,51 +199,73 @@ function needsHoldings(parent: AccessGrant, delegator: string): boolean {
   return !(parent.assigneeKind === undefined && delegator === parent.assignee);
 }
 
-/** Does `holding` make its holder a holder of `assignee`, held as `kind` (any kind when undefined)? */
+/** An ISO 8601 instant with a date, a time and `Z` or an offset — anything else is not a date here. */
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/** The instant's time, or NaN when it is not an ISO instant with `Z` or an offset. */
+export function instantTime(value: unknown): number {
+  return typeof value === 'string' && INSTANT.test(value) ? Date.parse(value) : Number.NaN;
+}
+
+/**
+ * Does `holding` show its holder held `assignee`? For a typed parent the record must be of the same
+ * kind and name exactly that IRI. For a parent written before `assigneeKind`, any record naming
+ * exactly that IRI counts (an organization or role merely mentioned on a membership does not).
+ */
 function holdingMatches(holding: Holding, assignee: string, kind?: AssigneeKind): boolean {
-  const asMembership = holding.kind === 'membership' && holding.held === assignee;
-  const asRole = holding.kind === 'membership' && holding.role === assignee;
-  const asGroup = holding.kind === 'membership' && holding.organization === assignee;
-  const asPost = holding.kind === 'post' && holding.held === assignee;
-  switch (kind) {
-    case 'membership': return asMembership;
-    case 'role': return asRole;
-    case 'group': return asGroup;
-    case 'post': return asPost;
-    case 'person': return false;
-    default: return asMembership || asRole || asGroup || asPost;
-  }
+  if (holding.held !== assignee) return false;
+  return kind === undefined || holding.kind === kind;
 }
 
-/** Was the holding in force at `at`: started, not ended, not revoked yet? */
+/**
+ * Was the holding in force at `at`: started, not ended, not revoked yet? Fail closed: a record
+ * without an interval, or with any date that is not an instant with `Z` or an offset, does not hold.
+ */
 function heldAt(holding: Holding, at: number): boolean {
-  if (Number.isNaN(at) || Number.isNaN(Date.parse(holding.interval.from)) || at < Date.parse(holding.interval.from)) return false;
-  if (holding.interval.until && at >= Date.parse(holding.interval.until)) return false;
-  return !(holding.revocation && at >= Date.parse(holding.revocation.revokedAt));
+  const from = instantTime(holding.interval?.from);
+  if (Number.isNaN(at) || Number.isNaN(from) || at < from) return false;
+  if (holding.interval.until !== undefined) {
+    const until = instantTime(holding.interval.until);
+    if (Number.isNaN(until) || at >= until) return false;
+  }
+  if (holding.revocation !== undefined) {
+    const revokedAt = instantTime(holding.revocation?.revokedAt);
+    if (Number.isNaN(revokedAt) || at >= revokedAt) return false;
+  }
+  return true;
 }
 
-export type HolderCheck = { holds: true; selfAssigned: boolean } | { holds: false; reason: DelegationFailure };
+export type HolderCheck =
+  | { holds: true; selfAssigned: boolean; legacy: boolean }
+  | { holds: false; reason: DelegationFailure; legacy: boolean };
 
 /**
  * Did `delegator` hold `parent` at `at`? By the parent's `assigneeKind`: a person is the assignee
- * itself; a membership, role, post or group is held through the app's holding records, which must
- * be in force at `at`. A grant written before `assigneeKind` counts if the delegator IS the assignee,
- * or through any record. A record proves only who held the parent — the parent must still be
- * delegable, and the rest of the chain must hold.
+ * itself; a membership, role, post or group is held through the app's holding records — a record of
+ * that kind naming that IRI, in force at `at`. A grant written before `assigneeKind` (`legacy`)
+ * counts if the delegator IS the assignee, or through a record naming exactly that IRI. A record
+ * proves only who held the parent — the parent must still be delegable, and the chain must hold.
+ * Malformed records never throw: they do not hold.
  */
 export function holderCheck(parent: AccessGrant, delegator: string, at: string, holdings?: HoldingLookup): HolderCheck {
+  const legacy = parent.assigneeKind === undefined;
   if (!needsHoldings(parent, delegator)) {
     return parent.assigneeKind === 'person' && delegator !== parent.assignee
-      ? { holds: false, reason: 'not-holder' }
-      : { holds: true, selfAssigned: false };
+      ? { holds: false, reason: 'not-holder', legacy }
+      : { holds: true, selfAssigned: false, legacy };
   }
   const answer = holdings?.(delegator, parent.assignee, parent.assigneeKind) ?? { failure: 'no-holding-resolver' as const };
-  if ('failure' in answer) return { holds: false, reason: answer.failure };
-  const instant = Date.parse(at);
-  const covering = answer.records.filter((holding) =>
-    holding.holder === delegator && holdingMatches(holding, parent.assignee, parent.assigneeKind) && heldAt(holding, instant));
-  if (covering.length === 0) return { holds: false, reason: 'not-holder' };
-  return { holds: true, selfAssigned: covering.every((holding) => holding.selfAssigned) };
+  if ('failure' in answer) return { holds: false, reason: answer.failure, legacy };
+  const instant = instantTime(at);
+  const covering = answer.records.filter((holding) => {
+    try {
+      return Boolean(holding) && holding.holder === delegator && holdingMatches(holding, parent.assignee, parent.assigneeKind) && heldAt(holding, instant);
+    } catch {
+      return false;
+    }
+  });
+  if (covering.length === 0) return { holds: false, reason: 'not-holder', legacy };
+  return { holds: true, selfAssigned: covering.every((holding) => holding.selfAssigned === true), legacy };
 }
 
 interface ChainState extends DelegationVerdict {
@@ -250,9 +275,9 @@ interface ChainState extends DelegationVerdict {
   depthCap: number;
 }
 
-const ROOT: ChainState = { holds: true, selfAssigned: false, inherited: [], depth: 0, depthCap: Infinity };
-const broken = (reason: DelegationFailure, selfAssigned = false): ChainState =>
-  ({ holds: false, reason, selfAssigned, inherited: [], depth: -1, depthCap: 0 });
+const ROOT: ChainState = { holds: true, selfAssigned: false, legacy: false, inherited: [], depth: 0, depthCap: Infinity };
+const broken = (reason: DelegationFailure, selfAssigned = false, legacy = false): ChainState =>
+  ({ holds: false, reason, selfAssigned, legacy, inherited: [], depth: -1, depthCap: 0 });
 const BROKEN = broken('chain');
 
 /**
@@ -279,8 +304,8 @@ export function delegationVerdict(
   memo: Map<string, ChainState> = new Map(),
   holdings?: HoldingLookup,
 ): DelegationVerdict {
-  const { holds, reason, selfAssigned, inherited } = chainState(grant, lookup, at, memo, holdings);
-  return { holds, ...(reason ? { reason } : {}), selfAssigned, inherited };
+  const { holds, reason, selfAssigned, legacy, inherited } = chainState(grant, lookup, at, memo, holdings);
+  return { holds, ...(reason ? { reason } : {}), selfAssigned, legacy, inherited };
 }
 
 function chainState(
@@ -312,15 +337,16 @@ function linkState(
   // Checked before walking further up, so the walk is never longer than `depth` links.
   if (depth !== (parent.derivedFrom?.depth ?? 0) + 1) return BROKEN;
   const above = chainState(parent, lookup, at, memo, holdings);
-  if (!above.holds) return broken(above.reason ?? 'chain', above.selfAssigned);
+  if (!above.holds) return broken(above.reason ?? 'chain', above.selfAssigned, above.legacy);
   // Who held the parent when this grant was given? (A holding proves only that.)
   const holder = holderCheck(parent, grant.provenance.grantedBy, grant.provenance.grantedAt, holdings);
-  if ('reason' in holder) return broken(holder.reason, above.selfAssigned);
+  const legacy = above.legacy || holder.legacy;
+  if ('reason' in holder) return broken(holder.reason, above.selfAssigned, legacy);
   const selfAssigned = above.selfAssigned || holder.selfAssigned;
-  if (parent.revocation?.includeDelegated || !linkHolds(grant, parent, at)) return broken('chain', selfAssigned);
+  if (parent.revocation?.includeDelegated || !linkHolds(grant, parent, at)) return broken('chain', selfAssigned, legacy);
   const depthCap = Math.min(above.depthCap, parent.delegation!.attenuation!.maxDepth);
-  if (depth > depthCap) return broken('chain', selfAssigned);
-  return { holds: true, selfAssigned, inherited: [...above.inherited, ...parent.conditions], depth, depthCap };
+  if (depth > depthCap) return broken('chain', selfAssigned, legacy);
+  return { holds: true, selfAssigned, legacy, inherited: [...above.inherited, ...parent.conditions], depth, depthCap };
 }
 
 /** One link: the child sits inside the parent's record, and was granted while the parent was in force. */
@@ -330,16 +356,23 @@ function linkHolds(child: AccessGrant, parent: AccessGrant, at: string): boolean
   const bounds = parent.delegation.attenuation;
   if (!child.actions.every((action) => bounds.actions.includes(action))) return false;
   if (!selectorContains(parent.target, child.target)) return false;
-  // The child's validity may not OUTLIVE the parent's…
-  if (parent.validity?.until && (!child.validity?.until || child.validity.until > parent.validity.until)) return false;
+  // Instants compare as times, never as strings (offsets differ). Not comparable → not held.
+  const time = (value?: string) => (value === undefined ? undefined : Date.parse(value));
+  const parentFrom = time(parent.validity?.from);
+  const parentUntil = time(parent.validity?.until);
+  // The child's validity may not OUTLIVE the parent's (checked against the record, not voided later)…
+  if (parentUntil !== undefined) {
+    const childUntil = time(child.validity?.until);
+    if (childUntil === undefined || !(childUntil <= parentUntil)) return false;
+  }
   // …and nothing the parent gave is in force before the parent's own grant starts.
-  if (parent.validity?.from && at < parent.validity.from) return false;
+  if (parentFrom !== undefined && !(Date.parse(at) >= parentFrom)) return false;
   // An ended grant mints nothing: the child was granted while the parent was in force.
   const grantedAt = Date.parse(child.provenance.grantedAt);
   if (Number.isNaN(grantedAt)) return false;
-  if (parent.validity?.from && grantedAt < Date.parse(parent.validity.from)) return false;
-  if (parent.validity?.until && grantedAt >= Date.parse(parent.validity.until)) return false;
-  if (parent.revocation && grantedAt >= Date.parse(parent.revocation.revokedAt)) return false;
+  if (parentFrom !== undefined && !(grantedAt >= parentFrom)) return false;
+  if (parentUntil !== undefined && !(grantedAt < parentUntil)) return false;
+  if (parent.revocation && !(grantedAt < Date.parse(parent.revocation.revokedAt))) return false;
   return true;
 }
 
@@ -420,7 +453,8 @@ function withinValidity(grant: AccessGrant, at: string): boolean {
   // window and even for evaluations dated before the revocation: history is
   // for audit, not for retroactive decisions.
   if (grant.revocation) return false;
-  if (grant.validity?.from && at < grant.validity.from) return false;
-  if (grant.validity?.until && at >= grant.validity.until) return false;
+  const now = Date.parse(at);
+  if (grant.validity?.from && !(now >= Date.parse(grant.validity.from))) return false;
+  if (grant.validity?.until && !(now < Date.parse(grant.validity.until))) return false;
   return true;
 }

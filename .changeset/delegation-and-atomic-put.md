@@ -30,10 +30,15 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
   - on the repositories (`{ holdings }`);
   - on the views.
 
-  The package checks the records' dates and revocation and trusts them as the app's word. **Without a
-  resolver, delegation from membership-, role-, post- or group-held grants fails closed.** The decision
-  gains `delegations` (`holds`, `reason`, `selfAssigned`) and lists unresolved holder checks in
-  `unresolvedConditions` as `holdings`.
+  A record counts only if its `kind` is the parent's `assigneeKind` and its `held` is the parent's
+  assignee. Its dates must be ISO instants with `Z` or an offset; anything else, or no interval, does not
+  hold. The package checks the records' dates and revocation and trusts them as the app's word.
+  **Without a resolver, delegation from membership-, role-, post- or group-held grants fails closed.**
+  The decision gains `delegations` (`holds`, `reason`, `selfAssigned`, and `legacy` for parents without a
+  kind) and lists unresolved holder checks in `unresolvedConditions` as `holdings`. **Decision records are
+  server-side:** do not return them to clients unfiltered.
+- **Hosts must set `provenance.grantedBy` from the authenticated actor**, never from client input: the
+  package cannot tell a WebID from another IRI.
 - **`includeDelegated` voids the whole chain.** `revokeGrantAsEvent(repo, id, { revokedBy, revokedAt, includeDelegated: true })`
   (also on the management API's `revokeGrant` input) voids every grant derived from it at any depth. Use
   it for compromise or misuse. A plain revocation can be widened to it later; the original who/when are kept.
@@ -42,7 +47,12 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
 **Writes (both repositories).**
 - `put()` throws `GrantWriteError` and writes nothing when any of these holds:
   - the grant is revoked: a revocation is final (`code: 'revoked'`);
-  - its `derivedFrom` would change (`'derivation-changed'`);
+  - its `derivedFrom` would change (`'derivation-changed'`), or its `assignee`, `assigneeKind`,
+    `provenance.grantedBy` or `provenance.grantedAt` would (`'immutable-changed'`; a kind may be added to
+    a grant that had none). A different holder means a new grant. Template re-application keeps the
+    original `grantedBy`/`grantedAt`;
+  - it is new and its id is named as a parent by other grants (`'id-in-use'`);
+  - a date is not an ISO instant with `Z` or an offset (`'invalid-instant'`);
   - it is a new derived grant whose parent is not in force by the **repository's clock**, or whose chain
     does not hold (`'delegation-invalid'`).
 
@@ -50,9 +60,9 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
 - **New required method `revokeAsEvent(grantId, revocation)`** on `WritablePolicyRepository`.
   `revokeGrantAsEvent` calls it. It records the revocation in one conditional write, so a concurrent put
   cannot undo it. Third-party repositories must implement it.
-- **`revoke(grantId)` (hard delete)** answers whether it deleted (`boolean`). It throws
-  `DelegatedGrantsError` instead of deleting a grant that live derived grants (not revoked, not expired)
-  depend on.
+- **`revoke(grantId)` (hard delete)** answers whether it deleted (`boolean`). It deletes only a grant that
+  is neither revoked (`GrantWriteError('revoked')`) nor anybody's parent (`DelegatedGrantsError`, listing
+  every descendant, live or void), so deleting and re-creating a parent cannot revive a chain.
 - `applyTemplate` after a revocation writes the next generation (`<id>:r2`, `<id>:r3`, …) instead of
   overwriting the revoked grant.
 - `InMemoryPolicyRepository.fromSnapshot` restores grants as stored, without the write checks.
@@ -67,14 +77,15 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
   `DELETE … INSERT … WHERE` whose WHERE pins the payload that was read; the repository reads back and
   retries. **SPARQL test fixtures that only handle `INSERT DATA` / `DELETE … WHERE` need to support
   `DELETE … INSERT … WHERE` with a `FILTER`.**
-- `revoke()` reads only the grant's ancestors and descendants, not the whole ledger.
+- `revoke()` reads only the grant's descendants, not the whole ledger.
+- Both repositories expose `now()` (their clock); the explainability views use it.
 - Edges already lost under 0.2.0 come back when each derived grant is put again.
 
 **New exports:**
 - `DelegationChecker`, `delegationVerdict`, `delegationHolds`, `holderCheck`, `MAX_DELEGATION_DEPTH`;
 - `AssigneeKind`, `ASSIGNEE_KINDS`, `Holding`, `HoldingResolver`, `DelegationOutcome`, `DelegationFailure`;
 - `GrantWriteError`, `grantWriteRefusal`, `revocationAfter`;
-- `liveDelegatedGrantIds`, `isLiveDelegation`, `DelegatedGrantsError`;
+- `descendantGrantIds`, `instantTime`, `DelegatedGrantsError`;
 - `AccessRevocation`, `PolicyRepositoryOptions`.
 
 Stored data needs no migration: namespace, term and shape IRIs are unchanged, and grants written by

@@ -379,36 +379,25 @@ describe('hard delete never orphans live delegated grants', () => {
       expect(await access(repository)).toEqual(ALL);
     });
 
-    it(`${name}: a grant with nothing live below it deletes as before`, async () => {
+    it(`${name}: only a grant that is neither revoked nor anybody's parent deletes`, async () => {
       const repository = make();
       for (const entry of chain()) await repository.put(entry);
-      await repository.revoke(id('d'));
+      expect(await repository.revoke(id('d'))).toBe(true);
       expect(await repository.grantById(id('d'))).toBeUndefined();
-
-      // C revoked with includeDelegated: nothing below B is live any more.
+      // C has no descendants left, but once revoked it is history and stays.
       await revokeGrantAsEvent(repository, id('c'), CASCADE);
-      await repository.revoke(id('b'));
-      expect(await repository.grantById(id('b'))).toBeUndefined();
+      expect(((await thrown(() => repository.revoke(id('c')))) as GrantWriteError)?.code).toBe('revoked');
+      // B still has C below it, revoked or not.
+      expect(((await thrown(() => repository.revoke(id('b')))) as DelegatedGrantsError)?.grantIds).toEqual([id('c')]);
     });
 
-    it(`${name}: a plainly revoked child still counts when a live grant hangs below it`, async () => {
-      const repository = make();
-      for (const entry of chain()) await repository.put(entry);
-      await revokeGrantAsEvent(repository, id('c'), PLAIN);
-      const error = await thrown(() => repository.revoke(id('b')));
-      expect((error as DelegatedGrantsError).grantIds).toEqual([id('d')]);
-    });
-
-    it(`${name}: expired grants below are not live`, async () => {
+    it(`${name}: void and expired descendants block a delete too`, async () => {
       const until = '2026-08-30T00:00:00.000Z';
       const repository = make();
       for (const entry of chain({ c: { validity: { until } }, d: { validity: { until } } })) await repository.put(entry);
-      expect(await thrown(() => repository.revoke(id('b')))).toBeInstanceOf(DelegatedGrantsError);
-
-      // The same store, seen later: by the repository's clock C and D have expired, so B deletes.
+      await revokeGrantAsEvent(repository, id('c'), PLAIN);
       const later = laterView(repository, '2026-09-15T00:00:00.000Z');
-      await later.revoke(id('b'));
-      expect(await later.grantById(id('b'))).toBeUndefined();
+      expect(((await thrown(() => later.revoke(id('b')))) as DelegatedGrantsError)?.grantIds).toEqual([id('c'), id('d')]);
     });
   }
 });

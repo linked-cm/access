@@ -143,7 +143,12 @@ export async function previewTemplateApplication(
   const changes: TemplateChange[] = [];
   const wanted: AccessGrant[] = [];
   for (const template of templateGrants(input)) {
-    const { grant, previous } = await currentGeneration(repository, template);
+    const current = await currentGeneration(repository, template);
+    const { previous } = current;
+    // Who granted it and when are fixed once a grant exists: a replace keeps them.
+    const grant = previous
+      ? { ...current.grant, provenance: { ...current.grant.provenance, grantedBy: previous.provenance.grantedBy, grantedAt: previous.provenance.grantedAt } }
+      : current.grant;
     wanted.push(grant);
     changes.push(previous ? { kind: 'replace', grant, previous } : { kind: 'create', grant });
   }

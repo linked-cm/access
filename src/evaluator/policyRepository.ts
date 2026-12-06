@@ -5,7 +5,7 @@
  * receives `{ policyVersion, grants }` as serialized JSON — decision 2).
  */
 import { type AccessGrant, type AccessRevocation, assertAccessGrant, deserializeGrant } from '../contracts/access.js';
-import { DelegationChecker, delegationVerdict, holderCheck, type HoldingLookup, type HoldingResolver } from './evaluator.js';
+import { DelegationChecker, delegationVerdict, holderCheck, type HoldingLookup, type HoldingResolver, instantTime } from './evaluator.js';
 
 /**
  * A grant store that could not be read.
@@ -35,7 +35,7 @@ export class PolicyReadError extends Error {
  */
 export class DelegatedGrantsError extends Error {
   constructor(readonly grantId: string, readonly grantIds: string[]) {
-    super(`[access] grant ${grantId} cannot be deleted: live grants were derived from it (${grantIds.join(', ')})`);
+    super(`[access] grant ${grantId} cannot be deleted: grants were derived from it (${grantIds.join(', ')})`);
     this.name = 'DelegatedGrantsError';
   }
 }
@@ -50,6 +50,12 @@ export type GrantWriteRefusal =
   | 'delegation-invalid'
   /** A new grant without `assigneeKind`. */
   | 'assignee-kind-missing'
+  /** A change to who holds the grant or where it came from (a different holder means a new grant). */
+  | 'immutable-changed'
+  /** A new grant under an id that other grants already name as their parent. */
+  | 'id-in-use'
+  /** A date that is not an ISO instant with `Z` or an offset. */
+  | 'invalid-instant'
   /** The grant kept changing under the write; nothing was written. */
   | 'conflict';
 
@@ -59,6 +65,11 @@ export class GrantWriteError extends Error {
     super(`[access] ${message}`);
     this.name = 'GrantWriteError';
   }
+}
+
+/** A hard delete refused because the grant is revoked: its revocation is history and stays. */
+export function revokedIsHistory(grantId: string): GrantWriteError {
+  return new GrantWriteError('revoked', grantId, `grant ${grantId} is revoked; its record stays as history and is not deleted`);
 }
 
 /** Options shared by the shipped repositories. */
@@ -88,11 +99,34 @@ export function revocationAfter(grant: AccessGrant, revocation: AccessRevocation
 
 const systemClock = () => new Date().toISOString();
 
-/** Has the grant ended at `now` — revoked, or outside its validity window? */
+/** Has the grant ended at `now` — revoked, or outside its validity window? Unreadable dates: ended. */
 function endedAt(grant: AccessGrant, now: string): boolean {
   if (grant.revocation) return true;
-  if (grant.validity?.from && now < grant.validity.from) return true;
-  return Boolean(grant.validity?.until && now >= grant.validity.until);
+  const at = Date.parse(now);
+  if (grant.validity?.from && !(at >= Date.parse(grant.validity.from))) return true;
+  return Boolean(grant.validity?.until && !(at < Date.parse(grant.validity.until)));
+}
+
+/** The grant's dates that are not ISO instants with `Z` or an offset. */
+function nonInstants(grant: AccessGrant): string[] {
+  const dates: Array<[string, string | undefined]> = [
+    ['validity.from', grant.validity?.from],
+    ['validity.until', grant.validity?.until],
+    ['provenance.grantedAt', grant.provenance.grantedAt],
+    ['revocation.revokedAt', grant.revocation?.revokedAt],
+  ];
+  return dates.filter(([, value]) => value !== undefined && Number.isNaN(instantTime(value))).map(([name]) => name);
+}
+
+/** Who holds a grant and where it came from: fixed once the grant exists. */
+function changedIdentity(existing: AccessGrant, grant: AccessGrant): string[] {
+  const changed: string[] = [];
+  if (existing.assignee !== grant.assignee) changed.push('assignee');
+  // A grant written before assigneeKind may be given one; a kind it has never changes.
+  if (existing.assigneeKind !== undefined && existing.assigneeKind !== grant.assigneeKind) changed.push('assigneeKind');
+  if (existing.provenance.grantedBy !== grant.provenance.grantedBy) changed.push('provenance.grantedBy');
+  if (existing.provenance.grantedAt !== grant.provenance.grantedAt) changed.push('provenance.grantedAt');
+  return changed;
 }
 
 /**
@@ -100,9 +134,13 @@ function endedAt(grant: AccessGrant, now: string): boolean {
  * undefined when it may. `lookup` must already hold the new grant's ancestors; `now` is the
  * repository's clock, never the caller's `grantedAt`.
  *
+ * - Dates are ISO instants with `Z` or an offset.
  * - A revoked grant is final.
- * - `derivedFrom` never changes after a grant is created.
- * - A NEW grant says what its assignee is (`assigneeKind`).
+ * - Who holds a grant and where it came from never change once it exists: `assignee`,
+ *   `assigneeKind` (one may be added to a grant written before it), `provenance.grantedBy`,
+ *   `provenance.grantedAt` and `derivedFrom`. A different holder means a new grant.
+ * - A NEW grant says what its assignee is (`assigneeKind`), and may not take an id that other grants
+ *   name as their parent (`referenced`): re-creating a deleted parent would revive its chain.
  * - A NEW derived grant needs a parent that is in force now, a delegator who holds it now (by the
  *   holdings `holdings` has fetched), and a chain that holds: an ended grant mints nothing, and a
  *   prohibit is nobody's parent.
@@ -113,15 +151,27 @@ export function grantWriteRefusal(
   lookup: (grantId: string) => AccessGrant | undefined,
   now: string,
   holdings?: HoldingLookup,
+  referenced = false,
 ): GrantWriteError | undefined {
+  const badDates = nonInstants(grant);
+  if (badDates.length > 0) {
+    return new GrantWriteError('invalid-instant', grant.id, `grant ${grant.id}: ${badDates.join(', ')} must be ISO instants with Z or an offset`);
+  }
   if (existing?.revocation) {
     return new GrantWriteError('revoked', grant.id, `grant ${grant.id} is revoked; a revocation is final, so write a new grant under a new id`);
   }
   if (existing && JSON.stringify(existing.derivedFrom ?? null) !== JSON.stringify(grant.derivedFrom ?? null)) {
     return new GrantWriteError('derivation-changed', grant.id, `grant ${grant.id}: derivedFrom cannot change after the grant is created`);
   }
+  const changed = existing ? changedIdentity(existing, grant) : [];
+  if (changed.length > 0) {
+    return new GrantWriteError('immutable-changed', grant.id, `grant ${grant.id}: ${changed.join(', ')} cannot change; a different holder or origin is a new grant`);
+  }
   if (!existing && !grant.assigneeKind) {
     return new GrantWriteError('assignee-kind-missing', grant.id, `grant ${grant.id}: a new grant needs assigneeKind (person, membership, role, post or group)`);
+  }
+  if (!existing && referenced) {
+    return new GrantWriteError('id-in-use', grant.id, `grant ${grant.id}: other grants name this id as their parent, so it cannot be reused`);
   }
   if (!existing && grant.derivedFrom) {
     const parent = lookup(grant.derivedFrom.grantId);
@@ -139,10 +189,6 @@ export function grantWriteRefusal(
   return undefined;
 }
 
-/** A derived grant that still needs its parent's record: not revoked and not expired at `now`. */
-export function isLiveDelegation(grant: AccessGrant, now: string): boolean {
-  return !grant.revocation && !(grant.validity?.until && now >= grant.validity.until);
-}
 
 export interface PolicyRepository {
   /** Every grant that could bear on the actor (direct + membership-derived). */
@@ -157,12 +203,14 @@ export interface PolicyRepository {
 export interface WritablePolicyRepository extends PolicyRepository {
   /** Every stored grant, revoked ones included — the management/audit view (T9c). */
   allGrants(): Promise<AccessGrant[]> | AccessGrant[];
-  /** Idempotent upsert; bumps the policy version. */
+  /** Idempotent upsert, under the rules of `grantWriteRefusal`; bumps the policy version. */
   put(grant: AccessGrant): void | Promise<void>;
   /**
-   * Removes the grant if present and answers whether it did; bumps the version only when it did.
-   * Throws `DelegatedGrantsError` (and removes nothing) while live grants derived from it depend on
-   * its record: revoke it as an event instead (`revokeGrantAsEvent`), which keeps the record.
+   * Hard delete: removes the grant if present and answers whether it did; bumps the version only
+   * when it did. Only a grant that is neither revoked nor anybody's parent is deleted: a revoked grant
+   * is history (`GrantWriteError('revoked')`), and a grant with ANY descendants, live or void, is
+   * refused with `DelegatedGrantsError` — so deleting and re-creating a parent can never revive a
+   * chain. Revoke it as an event instead (`revokeGrantAsEvent`).
    */
   revoke(grantId: string): boolean | Promise<boolean>;
   /**
@@ -170,39 +218,29 @@ export interface WritablePolicyRepository extends PolicyRepository {
    * concurrent put cannot undo it. Answers the grant as stored afterwards (undefined if absent).
    */
   revokeAsEvent(grantId: string, revocation: AccessRevocation): AccessGrant | undefined | Promise<AccessGrant | undefined>;
+  /** The repository's clock (ISO instant); the views use it. */
+  now?(): string;
 }
 
-/**
- * The grants derived from `grantId`, at any depth, that are still live (`isLiveDelegation`) and not
- * below a revocation with `includeDelegated` (one above `grantId` included). A revoked or expired
- * grant is not live, but the grants below it may be. Cycle-safe. Sorted.
- */
-export function liveDelegatedGrantIds(grantId: string, grants: Iterable<AccessGrant>, now: string): string[] {
-  const all = [...grants];
-  const byId = new Map(all.map((grant) => [grant.id, grant]));
-  const seenAbove = new Set<string>();
-  for (let current = byId.get(grantId); current && !seenAbove.has(current.id); current = current.derivedFrom ? byId.get(current.derivedFrom.grantId) : undefined) {
-    if (current.revocation?.includeDelegated) return [];
-    seenAbove.add(current.id);
-  }
+/** Every grant derived from `grantId`, at any depth, live or not (cycle-safe, sorted). */
+export function descendantGrantIds(grantId: string, grants: Iterable<AccessGrant>): string[] {
   const children = new Map<string, AccessGrant[]>();
-  for (const grant of all) {
+  for (const grant of grants) {
     if (!grant.derivedFrom) continue;
     children.set(grant.derivedFrom.grantId, [...(children.get(grant.derivedFrom.grantId) ?? []), grant]);
   }
-  const live: string[] = [];
+  const found: string[] = [];
   const seen = new Set([grantId]);
   const queue = [grantId];
   while (queue.length > 0) {
     for (const child of children.get(queue.shift()!) ?? []) {
       if (seen.has(child.id)) continue;
       seen.add(child.id);
-      if (child.revocation?.includeDelegated) continue;
-      if (isLiveDelegation(child, now)) live.push(child.id);
+      found.push(child.id);
       queue.push(child.id);
     }
   }
-  return live.sort();
+  return found.sort();
 }
 
 export class InMemoryPolicyRepository implements WritablePolicyRepository {
@@ -236,19 +274,26 @@ export class InMemoryPolicyRepository implements WritablePolicyRepository {
     const now = this.clock();
     const checker = new DelegationChecker(this, now, this.grants.values(), this.options.holdings);
     if (!existing && grant.derivedFrom) await checker.load(grant);
-    const refusal = grantWriteRefusal(grant, existing, (grantId) => this.grants.get(grantId), now, checker.holdingLookup);
+    const referenced = !existing && [...this.grants.values()].some((other) => other.derivedFrom?.grantId === grant.id);
+    const refusal = grantWriteRefusal(grant, existing, (grantId) => this.grants.get(grantId), now, checker.holdingLookup, referenced);
     if (refusal) throw refusal;
     this.grants.set(grant.id, grant);
     this.version += 1;
   }
 
   revoke(grantId: string): boolean {
-    if (!this.grants.has(grantId)) return false;
-    const live = liveDelegatedGrantIds(grantId, this.grants.values(), this.clock());
-    if (live.length > 0) throw new DelegatedGrantsError(grantId, live);
+    const grant = this.grants.get(grantId);
+    if (!grant) return false;
+    if (grant.revocation) throw revokedIsHistory(grantId);
+    const descendants = descendantGrantIds(grantId, this.grants.values());
+    if (descendants.length > 0) throw new DelegatedGrantsError(grantId, descendants);
     this.grants.delete(grantId);
     this.version += 1;
     return true;
+  }
+
+  now(): string {
+    return this.clock();
   }
 
   revokeAsEvent(grantId: string, revocation: AccessRevocation): AccessGrant | undefined {

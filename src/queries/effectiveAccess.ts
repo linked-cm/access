@@ -18,15 +18,16 @@ export interface EffectiveGrantEntry {
 }
 
 /**
- * Not revoked, and the delegation chain holds now — the same chain check the evaluator runs, so a
- * grant below a revocation with `includeDelegated` is not listed as effective.
+ * Not revoked, and the delegation chain holds at the repository's time (its `now()`, else the wall
+ * clock) — the same chain check the evaluator runs, so a grant below a revocation with
+ * `includeDelegated` is not listed as effective.
  */
 async function liveGrants(
-  repository: Pick<WritablePolicyRepository, 'grantById'>,
+  repository: Pick<WritablePolicyRepository, 'grantById' | 'now'>,
   grants: AccessGrant[],
   holdings?: HoldingResolver,
 ): Promise<AccessGrant[]> {
-  const delegations = new DelegationChecker(repository, new Date().toISOString(), grants, holdings);
+  const delegations = new DelegationChecker(repository, repository.now?.() ?? new Date().toISOString(), grants, holdings);
   const live: AccessGrant[] = [];
   for (const grant of grants) {
     if (!grant.revocation && (await delegations.check(grant)).holds) live.push(grant);

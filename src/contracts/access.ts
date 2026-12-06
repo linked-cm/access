@@ -134,9 +134,13 @@ export interface AccessDelegation {
  * - `post` — an org:Post; the holder is whoever holds the post.
  * - `group` — an organization, team or unit; the holders are its members.
  *
- * Required on every new grant. Grants written before it existed have none: a grant derived from one
- * counts if `grantedBy` IS the assignee, or if a holding shows `grantedBy` held it in any of the
- * ways above.
+ * For every kind but `person`, the app answers holding records (`Holding`) of that kind naming that
+ * IRI. Required on every new grant, and fixed once written. Grants written before it existed have
+ * none: a grant derived from one counts if `grantedBy` IS the assignee, or through a record naming
+ * exactly that IRI, and the decision marks it `legacy`.
+ *
+ * The package cannot tell a WebID from any other IRI, so a host MUST set `provenance.grantedBy` from
+ * the authenticated actor, never from client input.
  */
 export type AssigneeKind = 'person' | 'membership' | 'role' | 'post' | 'group';
 export const ASSIGNEE_KINDS: readonly AssigneeKind[] = ['person', 'membership', 'role', 'post', 'group'];
@@ -150,9 +154,9 @@ export const ASSIGNEE_KINDS: readonly AssigneeKind[] = ['person', 'membership', 
 export interface Holding {
   /** The person (WebID). */
   holder: string;
-  /** What is held: an org:Membership or an org:Post. */
-  kind: 'membership' | 'post';
-  /** The membership or post IRI. */
+  /** What is held, as a grant's `assigneeKind` names it. */
+  kind: Exclude<AssigneeKind, 'person'>;
+  /** The membership, role, post or group IRI that is held — what a grant's `assignee` would be. */
   held: string;
   /** The organization, team or unit the membership or post is in. */
   organization?: string;
@@ -265,7 +269,8 @@ export interface AccessDecision {
   /**
    * Every DERIVED grant that matched the request before its delegation was checked: whether its
    * chain held, why not, and whether it rests on a self-assigned holding (apps may apply stricter
-   * rules to those).
+   * rules to those). Decision records are server-side: they name grants, holders and why access
+   * failed, so do not return them to clients unfiltered.
    */
   delegations?: DelegationOutcome[];
   policyVersion: number;
@@ -289,6 +294,8 @@ export interface DelegationOutcome {
   reason?: DelegationFailure;
   /** Some link of the chain rests on a holding its holder assigned to themselves. */
   selfAssigned: boolean;
+  /** Some link of the chain rests on a parent written before `assigneeKind` (checked more loosely). */
+  legacy?: boolean;
 }
 
 export interface AuthorizationEvaluationService {

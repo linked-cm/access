@@ -31,9 +31,9 @@ import { DeleteBuilder } from '@_linked/core/queries/DeleteBuilder';
 import { inTransaction } from '@_linked/core/queries/transactionQuery';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
 import { type AccessGrant, type AccessRevocation, serializeGrant } from '../contracts/access.js';
-import { DelegationChecker, MAX_DELEGATION_DEPTH } from '../evaluator/evaluator.js';
+import { DelegationChecker } from '../evaluator/evaluator.js';
 import {
-  DelegatedGrantsError, grantWriteRefusal, GrantWriteError, isLiveDelegation, PolicyReadError,
+  DelegatedGrantsError, grantWriteRefusal, GrantWriteError, PolicyReadError, revokedIsHistory,
   type PolicyRepositoryOptions, revocationAfter, type WritablePolicyRepository,
 } from '../evaluator/policyRepository.js';
 import { AccessGrantEntity, PolicyRegistryEntity } from '../shapes/AccessGrantEntity.js';
@@ -60,20 +60,27 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
   }
 
   /**
-   * Upsert. Throws `GrantWriteError` (and writes nothing) when the grant is revoked, its
-   * `derivedFrom` would change, or it is a new derived grant its parent cannot hand on now.
+   * Upsert. Throws `GrantWriteError` (and writes nothing) when `grantWriteRefusal` says no: a revoked
+   * grant, a changed holder or origin, a new grant without `assigneeKind` or under an id other grants
+   * name as their parent, or a new derived grant its parent cannot hand on now. On a SPARQL store,
+   * "other grants name this id" is read through the `derivedFromGrant` edges before the write.
    */
   async put(grant: AccessGrant): Promise<void> {
     // Every optional property is named, so a value the new grant no longer has is cleared
     // (an update replaces only the properties it names). Validates via serializeGrant.
     const values = { ...CLEARED_OPTIONAL_VALUES, ...grantToValues(grant) };
-    await this.writeGrant(grant.id, async (existing) => {
+    await this.writeGrant(grant.id, async (existing, tx) => {
       const checker = new DelegationChecker(this, this.clock(), [], this.options.holdings);
       if (!existing && grant.derivedFrom) await checker.load(grant);
-      const refusal = grantWriteRefusal(grant, existing, checker.lookup, checker.at, checker.holdingLookup);
+      const referenced = !existing && (await this.childrenOf(grant.id, tx)).length > 0;
+      const refusal = grantWriteRefusal(grant, existing, checker.lookup, checker.at, checker.holdingLookup, referenced);
       if (refusal) throw refusal;
       return { values, payload: values.payload, result: undefined };
     });
+  }
+
+  now(): string {
+    return this.clock();
   }
 
   async revokeAsEvent(grantId: string, revocation: AccessRevocation): Promise<AccessGrant | undefined> {
@@ -95,7 +102,7 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
    */
   private async writeGrant<R>(
     grantId: string,
-    decide: (existing: AccessGrant | undefined) => Promise<{ values?: Record<string, unknown>; payload?: string; result: R }>,
+    decide: (existing: AccessGrant | undefined, tx?: Tx) => Promise<{ values?: Record<string, unknown>; payload?: string; result: R }>,
   ): Promise<R> {
     const transactional = Boolean(this.ds?.supports?.includes('transactions') && this.ds.beginTransaction && this.ds.commit);
     for (let attempt = 0; attempt < WRITE_ATTEMPTS; attempt += 1) {
@@ -104,7 +111,7 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
         const tx = await ds.beginTransaction!();
         try {
           const raw = await this.readPayload(grantId, tx);
-          const { values, result } = await decide(raw ? grantFromPayload(raw) : undefined);
+          const { values, result } = await decide(raw ? grantFromPayload(raw) : undefined, tx);
           if (!values) {
             await ds.rollback?.(tx);
             return result;
@@ -154,8 +161,9 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
           if (tx) await ds!.rollback?.(tx);
           return false;
         }
-        const live = await this.liveDescendants(grantFromPayload(raw), tx);
-        if (live.length > 0) throw new DelegatedGrantsError(grantId, live);
+        if (grantFromPayload(raw).revocation) throw revokedIsHistory(grantId);
+        const descendants = await this.descendants(grantId, tx);
+        if (descendants.length > 0) throw new DelegatedGrantsError(grantId, descendants);
         await this.run(DeleteBuilder.from(AccessGrantEntity, { id: grantId }) as unknown as ExecTarget, tx);
         await this.bumpVersion(tx);
       } catch (error) {
@@ -173,29 +181,20 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
     throw new GrantWriteError('conflict', grantId, `grant ${grantId} kept changing during the delete; nothing was deleted`);
   }
 
-  /** As `liveDelegatedGrantIds`, reading only this grant's ancestors and descendants. */
-  private async liveDescendants(grant: AccessGrant, tx?: Tx): Promise<string[]> {
-    const now = this.clock();
-    const seenAbove = new Set<string>();
-    for (let current: AccessGrant | undefined = grant; current && !seenAbove.has(current.id) && seenAbove.size <= MAX_DELEGATION_DEPTH;) {
-      if (current.revocation?.includeDelegated) return [];
-      seenAbove.add(current.id);
-      const parentRaw: string | undefined = current.derivedFrom ? await this.readPayload(current.derivedFrom.grantId, tx) : undefined;
-      current = parentRaw ? grantFromPayload(parentRaw) : undefined;
-    }
-    const live: string[] = [];
-    const seen = new Set([grant.id]);
-    const queue = [grant.id];
+  /** Every grant derived from `grantId`, at any depth (through `derivedFromGrant` edges; cycle-safe, sorted). */
+  private async descendants(grantId: string, tx?: Tx): Promise<string[]> {
+    const found: string[] = [];
+    const seen = new Set([grantId]);
+    const queue = [grantId];
     while (queue.length > 0) {
       for (const child of await this.childrenOf(queue.shift()!, tx)) {
         if (seen.has(child.id)) continue;
         seen.add(child.id);
-        if (child.revocation?.includeDelegated) continue;
-        if (isLiveDelegation(child, now)) live.push(child.id);
+        found.push(child.id);
         queue.push(child.id);
       }
     }
-    return live.sort();
+    return found.sort();
   }
 
   /** The grants whose stored `derivedFromGrant` edge points at `grantId`. */
