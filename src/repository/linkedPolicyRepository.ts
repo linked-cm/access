@@ -7,9 +7,14 @@
  * explicit FusekiStore in tests, the EG's store). The optional `ds` target
  * threads through every call, mirroring syncShapes' explicit-dataset pattern.
  *
- * Writes are delete→create on the grant IRI (idempotent re-puts, same pattern
- * as shape materialization) and every mutation bumps the per-dataset
- * PolicyRegistry version — the monotonic number cache keys and decisions carry.
+ * A put is ONE upsert on the grant IRI: core compiles it to a single
+ * `DELETE … INSERT … WHERE` over the grant's own properties, so the store never
+ * holds the grant missing or doubled (a failed write changes nothing, a
+ * concurrent put replaces it whole), and links that point AT the grant (a
+ * derived grant's `derivedFromGrant`, any app node) are left alone. A typed
+ * delete would remove those links with the node. Every mutation bumps the
+ * per-dataset PolicyRegistry version — the monotonic number cache keys and
+ * decisions carry.
  */
 import { DeleteBuilder } from '@_linked/core/queries/DeleteBuilder';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
@@ -20,15 +25,19 @@ import { grantFromPayload, grantToValues } from './grantMapping.js';
 
 const REGISTRY_ID = 'https://data.create.now/access#registry';
 
+/** The optional stored properties: `undefined` deletes the old value in an upsert. */
+const CLEARED_OPTIONAL_VALUES = { validFrom: undefined, validUntil: undefined, derivedFromGrant: undefined };
+
 type ExecTarget = { exec: (target?: IDataset) => Promise<unknown> };
 
 export class LinkedPolicyRepository implements WritablePolicyRepository {
   constructor(private readonly ds?: IDataset) {}
 
   async put(grant: AccessGrant): Promise<void> {
-    const values = grantToValues(grant); // validates via serializeGrant
-    await (DeleteBuilder.from(AccessGrantEntity, { id: grant.id }) as unknown as ExecTarget).exec(this.ds);
-    await (AccessGrantEntity.create(values as never).withId(grant.id) as unknown as ExecTarget).exec(this.ds);
+    // Every optional property is named, so a value the new grant no longer has is cleared:
+    // an upsert replaces only the properties it names.
+    const values = { ...CLEARED_OPTIONAL_VALUES, ...grantToValues(grant) }; // validates via serializeGrant
+    await (AccessGrantEntity.upsert(values as never).for(grant.id) as unknown as ExecTarget).exec(this.ds);
     await this.bumpVersion();
   }
 
@@ -139,9 +148,12 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
      * STRICT here, deliberately. A read failure that degraded to 0 would make the next bump
      * write 1 and walk the counter backwards — and clients treat an unchanged-or-lower version
      * as "decisions cannot have changed", so they would serve stale permissions after a revoke.
+     *
+     * The write is one upsert, so there is no moment without a registry node (a failure between a
+     * delete and a create used to leave none, and the next read reported 0). Two writers that read
+     * the same version still both write version + 1: see the backlog.
      */
     const current = await this.readVersion();
-    await (DeleteBuilder.from(PolicyRegistryEntity, { id: REGISTRY_ID }) as unknown as ExecTarget).exec(this.ds);
-    await (PolicyRegistryEntity.create({ version: String(current + 1) } as never).withId(REGISTRY_ID) as unknown as ExecTarget).exec(this.ds);
+    await (PolicyRegistryEntity.upsert({ version: String(current + 1) } as never).for(REGISTRY_ID) as unknown as ExecTarget).exec(this.ds);
   }
 }
