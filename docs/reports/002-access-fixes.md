@@ -349,6 +349,88 @@ $ npm pack --dry-run       total files: 78, package size: 80.7 kB    [exit 0, 0.
 Fuseki 6.2.0 (throwaway container, own port): 4 passed
 ```
 
+### Addendum: adversarial review
+
+An independent adversarial review ran executable probes against the branch and found the holes below.
+Each is fixed, with a regression test that has the refused case (and that the store is unchanged) and
+its control; both repositories answer with the same code. The new tests are in
+`src/evaluator/writeBounds.test.ts` (101 tests, 77 of which failed against the code before the fixes)
+and `src/contracts/access.test.ts`.
+
+- **`maxDepth` could be anything.** Only `< 1` was checked, so `"x"`, `{}`, `NaN` and `Infinity` passed
+  and lifted the depth cap for everything below; `NaN` was stored as `null` and made the grant unreadable
+  in `LinkedPolicyRepository`. `assertAccessGrant` now requires an integer >= 1 (on every write and
+  read), and the evaluator treats any other cap as a broken chain.
+- **Grant shape.** `conditions` must be an array, `delegation.delegable` a boolean, `assignee` a string.
+  A grant put without `conditions` used to be accepted and then crash evaluation. It is **refused, not
+  normalised**: the contract type already requires the field, and `assertAccessGrant` is an assertion
+  that never changes what it is given.
+- **Derived grants are permit-only** (owner's decision: a delegate can pass access on, never block
+  someone). `put()` refuses a derived grant that is not a `permit`, new or revised, with
+  `derived-prohibit`. A derived prohibit already stored is an invalid link: it denies nothing, permits
+  nothing, and the decision lists it in `delegations` with `reason: 'derived-prohibit'` (a grant derived
+  from it reports `chain`). Before, such a grant denied when its chain held and silently stopped denying
+  when no holding resolver was configured. Root prohibits are unchanged.
+- **The in-memory repository shared objects.** A caller could change a grant it had read or put and so
+  change the store without any check, including deleting `revocation` from the object `revokeAsEvent`
+  answered. It now copies on put, on every read and on revoke; a snapshot is restored from strings.
+- **In-memory put race.** `put()` read the stored grant, awaited the holding resolver, then wrote: a put
+  and a cascading revocation that landed meanwhile were overwritten. It now awaits first, then checks
+  against what is stored at that moment and writes in one synchronous step.
+- **`grantedAt` could be backdated.** A new grant's `grantedAt` was only bounded on the future side, so a
+  delegator could date a grant into an older, properly issued holding and hide that the current one is
+  self-assigned. `put()` now refuses a new grant's `grantedAt` outside the repository's clock ±
+  `CLOCK_SKEW_MS` (`backdated`, or `revision-in-future` as before). The value is **not rewritten**: the
+  docs said `grantedAt` is the caller's claim, and it still is, but it must be near the clock. Templates
+  pass their `now` through, so a stale `now` is refused the same way.
+- **`revokedAt` was taken on trust.** A backdated `revokedAt` turned a plain revocation into a cascade
+  (everything derived after that date became void), and an invalid one left a grant that no longer
+  serialised. Both repositories now refuse it before anything is read or written: `invalid-instant`,
+  `backdated` or `revision-in-future`. The same bound applies to a revocation set through `put()`.
+- **A revision stamp could be reused.** `revisedAt` only had to be no earlier than the stored one, so a
+  second, different change could carry the first one's who and when. It must now be strictly later than
+  the stored one (or than `grantedAt`), within the clock ± skew, and a stamp cannot be dropped.
+- **Zone-less dates from 0.2.x locked a grant.** Every date was validated on every write, so a grant
+  whose stored `grantedAt` had no zone could never be written again. Only dates the write sets or changes
+  are validated now; unchanged ones are compared.
+- **Small.** A holding record whose `selfAssigned` is not a boolean is malformed and does not count.
+  `cacheExpiry` compares times, not strings, and answers `now` when a date cannot be read.
+
+**Investigated, not changed.** "A revision stamped 5 minutes ahead, then an honest revision at the clock's
+now is refused" is real but bounded: the second revision is not strictly later than the stored stamp
+until the clock passes it, at most `CLOCK_SKEW_MS` later, and it takes write access to cause. Removing it
+means a smaller allowance for `revisedAt` or giving up strict order inside the window, which is the
+owner's choice. It is tested as documented behaviour and listed in the backlog.
+
+**Behaviour to know about.**
+- Refusal codes added: `backdated`, `derived-prohibit`. `DelegationFailure` gains `derived-prohibit`.
+- Two revisions of one grant with the same `revisedAt`: the second is refused (`revision-unattributed`).
+- Historical grants cannot be imported through `put()` any more (their `grantedAt` is not near the clock).
+- Fixtures changed, not the rules: test repositories take a clock that the fixtures move to when each
+  record says it was written.
+
+**Left for the backlog** (`docs/backlog/002-access-fixes-follow-ups.md`): `applyTemplate` half applied
+when a later put is refused; `grantHistoryForProject` prefix match; views called without `holdings`;
+key order and instant spelling counted as changes; the stamp-ahead window; importing historical grants;
+malformed payloads already stored; and two SPARQL questions the review could not prove either way.
+
+**The reviewer's probes after the fixes.** The probes seed their grants two months before their fixed
+clock, which `put()` now refuses, so most of them (controls included) stop at their first seed and say
+nothing either way; the ported tests above replace them with a clock that moves. Of those that still
+run: the id and assignee injection probes pass, as do the boundary, legacy-upgrade and zone-less
+upgrade probes. The half-applied-template probe passes only because it re-applies at the same instant,
+which is now refused before anything is written; that defect stays in the backlog.
+
+**Gate:**
+
+```
+$ npm run typecheck        [exit 0, 1.4s]
+$ npm test                 Tests: 4 skipped, 296 passed, 300 total   [exit 0, 3.5s]   (191 + 105)
+$ npm run build            ✔ Build successful with warnings (the known @jest/globals warning)  [exit 0, 2.4s]
+$ npm pack --dry-run       total files: 78, package size: 86.4 kB    [exit 0, 0.3s]
+Fuseki: not run in this round (its fixtures were updated to the new rules; the suite skips without a store)
+```
+
 ## Details
 
 - **Why the old put stripped links.** Core 3 compiles a typed delete by id to
@@ -367,9 +449,10 @@ Fuseki 6.2.0 (throwaway container, own port): 4 passed
   holding, so data written by any tool is judged. `put()` checks a NEW derived grant's parent and holder by
   the repository's clock. Together: through `put()`, no grant can be derived from a parent that has
   already ended, or by someone who does not hold it at that moment, and `grantedAt`, `grantedBy`,
-  `assignee`, `assigneeKind` and `derivedFrom` cannot change afterwards. `grantedAt` is still the caller's
-  claim: a backdated or future-dated value is not rejected by itself, but it must also pass the
-  evaluation-time checks at that value.
+  `assignee`, `assigneeKind` and `derivedFrom` cannot change afterwards. `grantedAt` is the caller's value,
+  stored as given, but `put()` refuses a new grant whose `grantedAt` is more than `CLOCK_SKEW_MS` from the
+  repository's clock, either way (see the adversarial review addendum): the write check and the
+  evaluation check then look at the same moment.
 - **Cost.** `DelegationChecker` is seeded with the candidate grants, reads each missing ancestor once,
   and memoizes each grant's chain state (depth, smallest `maxDepth` above, inherited conditions).
   200 chained grants held by one actor: 0 extra reads, against 19,900 before.

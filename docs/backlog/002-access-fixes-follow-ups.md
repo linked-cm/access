@@ -54,3 +54,46 @@ Found during [report 002](../reports/002-access-fixes.md). None blocks the relea
 - [ ] **The explainability views still ignore validity windows** and use the wall clock.
   `effectiveAccessForActor` and `subjectsForTarget` drop revoked grants and broken chains, but still
   list a grant outside its window. They also do not evaluate conditions, since they have no request.
+- [ ] **`applyTemplate` can be half applied.** It writes the template grant, then each refinement. When a
+  later put is refused (a bad refinement, a stale `now`), the earlier ones have landed. Validate every
+  grant first, then write; on a transactional store, one transaction.
+- [ ] **`grantHistoryForProject` matches a workspace by prefix without a separator.** A project under
+  `…/workspace/acme-evil/…` lists the grants of workspace `…/workspace/acme`. `selectorContains` appends
+  `/`; the history view should use the same test. It is a view, not enforcement.
+- [ ] **Views called without `holdings` list nothing where the evaluator allows.** `effectiveAccessForActor`
+  and `subjectsForTarget` take the holding resolver per call. Without it, a grant derived from a role-,
+  post-, membership- or group-held parent is left out (fail closed), while an evaluator that has the
+  resolver permits. The views could take the resolver from the repository's options.
+- [ ] **Key order and instant spelling count as changes.** `derivedFrom` is compared as written, so the
+  same value with its keys in another order is `derivation-changed`, and the same instant spelled
+  differently (`…:00Z` for `…:00.000Z`) is `immutable-changed`. Both fail closed. Compare `derivedFrom` by
+  field and immutable instants by time.
+- [ ] **A revision stamp ahead of the clock holds later revisions back, for at most the skew.** A
+  `revisedAt` up to 5 minutes ahead of the repository's clock is accepted (hosts' clocks differ). Until
+  the clock passes it, a revision stamped "now" is not strictly later and is refused
+  (`revision-unattributed`). It ends by itself after at most `CLOCK_SKEW_MS`, and only someone who can
+  already write the grant can cause it. Closing it means either a smaller allowance for `revisedAt` or
+  giving up strict order inside the window: an owner decision.
+- [ ] **Backdating inside the skew window.** `put()` checks the delegator's holding at the repository's
+  clock, and evaluation reads it at the grant's `grantedAt`, which may be up to 5 minutes earlier. A
+  holding that changed inside that window (a proper one ended, a self-assigned one began) can still be
+  dated to the earlier side. Checking the holding at both instants on write, or flagging by the later
+  one, would close it.
+- [ ] **Two revisions of one grant in the same millisecond.** The second is refused
+  (`revision-unattributed`), because a stamp is used once. The caller retries with a later `revisedAt`.
+  A per-grant revision counter would order them without relying on the clock (a contract change).
+- [ ] **Importing historical grants.** `put()` refuses a new grant whose `grantedAt` is not near the
+  clock, so a migration cannot go through it. `InMemoryPolicyRepository.fromSnapshot` restores without
+  write checks; `LinkedPolicyRepository` has no such entry and an import writes the store directly. An
+  explicit, separately authorized import method would close this.
+- [ ] **SPARQL (not proven either way): a read-back that does not match re-decides on another writer's
+  state.** After a conditional update, the repository reads the payload back and, when it differs, runs
+  the decision again on what it finds. Whether that can accept a write decided against a state that is
+  gone again by the time it lands needs a test on a real store with three writers.
+- [ ] **SPARQL (not proven either way): stale triples on a real store.** Whether the conditional
+  `DELETE … INSERT … WHERE` can leave values of an optional or multi-valued property behind (old
+  `validFrom`/`validUntil`, actions) when the grant changes shape between the read and the write needs a
+  run against Fuseki.
+- [ ] **Malformed payloads already in a store are unreadable.** `deserializeGrant` refuses them, so
+  `LinkedPolicyRepository` cannot read, revoke or delete such a grant (it fails closed, and evaluation for
+  the same assignee raises). A repair tool that lists and fixes them would help an operator.

@@ -27,7 +27,7 @@ A grant may be **delegable**: whoever holds it may derive grants from it (`deriv
 along the whole chain, at every evaluation and when it is written:
 
 - **Bounded at creation.** A derived grant's actions, target and depth stay within every ancestor's bounds
-  (the smallest `maxDepth` above binds). Its `until` is no later than the parent's: that bound is checked
+  (the smallest `maxDepth` above binds; `maxDepth` is an integer >= 1). Its `until` is no later than the parent's: that bound is checked
   against the parent's record. The grant is not voided later because the parent ended.
 - **Only a holder may derive.** `provenance.grantedBy` must have held the parent at `provenance.grantedAt`.
   What that means depends on the parent's `assigneeKind`:
@@ -39,6 +39,9 @@ along the whole chain, at every evaluation and when it is written:
   The package checks those records' dates and revocation; it trusts them as the app's word. No resolver,
   a failing one, or no covering record fails closed, and the decision says why (`delegations`,
   `unresolvedConditions`).
+- **A derived grant is a permit.** A delegate can pass access on, never block someone: `put()` refuses a
+  derived `prohibit` (`derived-prohibit`). One found in stored data is ignored: it denies nothing, and the
+  decision lists it in `delegations` with that reason. Only a root grant can prohibit.
 - **A derived grant stands on its own.** When its parent is revoked, expires, or its holder leaves the
   position, the grants it gave before that keep working. One that was already delegable then keeps its own
   delegation right, within its own record, and can still grant onward. An ended grant mints nothing: a grant derived
@@ -49,9 +52,16 @@ along the whole chain, at every evaluation and when it is written:
   `provenance.grantedAt` and `derivedFrom` never change: a re-put that changes them is refused, and a
   different holder is a new grant. A derived grant may then only narrow (`widening-refused` otherwise),
   whether or not its ancestors have ended; root grants are the app's to change. Every change to an existing
-  grant carries `provenance.revisedBy` and `revisedAt`, set by the host from the authenticated actor. A revoked grant is final. A hard delete removes only a grant that is
+  grant carries `provenance.revisedBy` and `revisedAt`, set by the host from the authenticated actor; each
+  `revisedAt` is strictly later than the one before. A revoked grant is final. A hard delete removes only a grant that is
   neither revoked nor anybody's parent, and a new grant cannot take an id other grants name as their parent.
   Dates are ISO instants with `Z` or an offset.
+- **Dated by the repository's clock.** A new grant's `grantedAt`, a revision's `revisedAt` and a revocation's
+  `revokedAt` are the caller's values, stored as given, but each must be within 5 minutes (`CLOCK_SKEW_MS`) of
+  the repository's clock (`{ clock }` on the repositories): `backdated` or `revision-in-future` otherwise. So
+  a grant cannot claim it was given earlier than it was, and a revocation cannot reach back before it was made.
+- **The in-memory repository copies.** `InMemoryPolicyRepository` never shares an object with its callers:
+  changing a grant you put or read changes nothing in the store.
 
 **Hosts must set `provenance.grantedBy` from the authenticated actor**, never from client input: the
 package cannot tell a WebID from another IRI. **Decision records are server-side**: they name grants, holders
