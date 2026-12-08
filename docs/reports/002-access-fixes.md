@@ -431,6 +431,68 @@ $ npm pack --dry-run       total files: 78, package size: 86.4 kB    [exit 0, 0.
 Fuseki: not run in this round (its fixtures were updated to the new rules; the suite skips without a store)
 ```
 
+### Addendum: second adversarial round
+
+A second round confirmed the nine fixes above and found the items below. The owner's direction for this
+round: this is still development and no stored data is worth protecting, so defects are fixed in the
+code, nothing is added to tolerate old or malformed stored data, and 0.3.0 assumes a clean store.
+
+- **A prohibit that could not be checked stopped denying.** A root `prohibit` with a resolver condition
+  whose resolver was missing or threw was dropped like an unresolved permit, so the request was allowed.
+  It now denies, and the decision lists it in `unresolvedConditions`. A condition known to fail still
+  takes the prohibit out, wherever it stands in the list.
+- **Revision order was too strict.** "Strictly later" refused a revision in the same millisecond as the
+  creation (197 of 200 tries on the system clock). `revisedAt` must now be no earlier than the stored one
+  and than `grantedAt`, and within the clock ± skew on every change, so an old stamp still cannot be sent
+  again. An unstamped change is still `revision-unattributed`. The fixture accommodations for the strict
+  rule are gone (later template `now`s, clock steps after seeding, the tolerated loser in the concurrent
+  put test).
+- **Revocation replay and widening were refused.** `revokedAt` was bounded by the clock on every call, so
+  sending a stored revocation again a day later, or widening it with `includeDelegated`, failed. The
+  bound now applies only to a revocation that will be stored (the grant is not revoked yet). On a revoked
+  grant the stored who and when stay; it never narrows back. A revoked grant is also checked first in
+  `put()`, so a put over one always answers `revoked`.
+- **The two repositories judged different objects.** `LinkedPolicyRepository.put` checked the caller's
+  object and stored its JSON, so a `toJSON` could show the checks a narrowing and store a widening.
+  Both repositories now check and store the same plain-JSON copy (`storedForm`); `Date` values and
+  values that do not serialize get the same outcome in both. `id` must be a non-empty string, and
+  `derivedFrom` must carry a `grantId` and an integer `depth` >= 1, in the contract.
+- **Validity bounds were compared as strings.** They are compared as instants.
+- **A broken clock looked like a grant refusal.** A repository clock that answers anything but an ISO
+  instant string with a zone now throws `PolicyClockError` at each use. A `Date` is not normalised: it is
+  a configuration error too, and the message says to return `toISOString()`.
+- **Docs.** The changeset no longer says 0.2.x grants keep working; it states the clean-store assumption
+  and lists what a host must do. The README has "Upgrading to 0.3.0" and "Seeding and tests".
+- **Test naming.** The evaluator's non-integer depth cap test is named a defensive unit test: no shipped
+  repository can hold such a grant.
+
+**Removed.** The zone-less date allowance added in the first round (only dates a write sets or changes
+were validated) and its tests: every date is validated on every write again. Depths of 0, negative or
+fractional in stored fixtures: the contract refuses them now.
+
+**Kept, with a recommendation.** The `legacy` path for grants without `assigneeKind` was left alone as
+instructed. With a clean store it is dead compatibility and should go (backlog).
+
+**Backlog added:** no tolerant reads or repair tool (and what one malformed record does), a dedicated
+import method, template id squatting, the SPARQL races on a real store, an unparseable stored
+`grantedAt`, and the `legacy` path.
+
+**The second round's probes after the fixes** (21 run, 21 pass; they print rather than assert): the
+unresolved prohibit denies in both repositories; create-then-revise on the system clock is refused 0 of
+200 times; replay and widening of a stored revocation work a day later and narrowing back does nothing;
+every non-JSON input gets the same outcome in both repositories; a widening `toJSON` is
+`widening-refused` in both; every broken clock is a `PolicyClockError`.
+
+**Gate:**
+
+```
+$ npm run typecheck        [exit 0, 1.4s]
+$ npm test                 Tests: 4 skipped, 362 passed, 366 total   [exit 0, 3.5s]
+$ npm run build            ✔ Build successful with warnings (the known @jest/globals warning)  [exit 0, 2.2s]
+$ npm pack --dry-run       total files: 78, package size: 89.3 kB    [exit 0, 0.3s]
+Fuseki: not run in this round
+```
+
 ## Details
 
 - **Why the old put stripped links.** Core 3 compiles a typed delete by id to

@@ -52,16 +52,54 @@ along the whole chain, at every evaluation and when it is written:
   `provenance.grantedAt` and `derivedFrom` never change: a re-put that changes them is refused, and a
   different holder is a new grant. A derived grant may then only narrow (`widening-refused` otherwise),
   whether or not its ancestors have ended; root grants are the app's to change. Every change to an existing
-  grant carries `provenance.revisedBy` and `revisedAt`, set by the host from the authenticated actor; each
-  `revisedAt` is strictly later than the one before. A revoked grant is final. A hard delete removes only a grant that is
+  grant carries `provenance.revisedBy` and `revisedAt`, set by the host from the authenticated actor; a
+  `revisedAt` is never earlier than the one before. A revoked grant is final. A hard delete removes only a grant that is
   neither revoked nor anybody's parent, and a new grant cannot take an id other grants name as their parent.
   Dates are ISO instants with `Z` or an offset.
-- **Dated by the repository's clock.** A new grant's `grantedAt`, a revision's `revisedAt` and a revocation's
-  `revokedAt` are the caller's values, stored as given, but each must be within 5 minutes (`CLOCK_SKEW_MS`) of
-  the repository's clock (`{ clock }` on the repositories): `backdated` or `revision-in-future` otherwise. So
-  a grant cannot claim it was given earlier than it was, and a revocation cannot reach back before it was made.
-- **The in-memory repository copies.** `InMemoryPolicyRepository` never shares an object with its callers:
-  changing a grant you put or read changes nothing in the store.
+- **Dated by the repository's clock.** A new grant's `grantedAt`, a revision's `revisedAt` and a first
+  revocation's `revokedAt` are the caller's values, stored as given, but each must be within 5 minutes
+  (`CLOCK_SKEW_MS`) of the repository's clock: `backdated` or `revision-in-future` otherwise. So a grant cannot
+  claim it was given earlier than it was, and a revocation cannot reach back before it was made. A revocation
+  that is already stored keeps its who and when: sending it again is a no-op, and `includeDelegated` widens it.
+- **What is checked is what is stored.** Both repositories check and store the grant's plain-JSON copy, never
+  the caller's object. `InMemoryPolicyRepository` also answers copies: changing a grant you put or read changes
+  nothing in the store.
+- **Deny fails closed.** A `prohibit` whose resolver condition cannot be checked (no resolver, or it throws)
+  denies, and the decision lists it in `unresolvedConditions`. A `permit` in that state grants nothing.
+
+## Upgrading to 0.3.0
+
+0.3.0 assumes a **clean store**: reseed. Grants written by 0.2.x are not migrated and are not promised to
+read; one stored grant that breaks the contract makes reads of it throw `AccessContractError`. A host must:
+
+- write derived grants as `permit` only (prohibits are root grants);
+- give every delegable grant an integer `maxDepth` >= 1, a boolean `delegable`, and every grant a `conditions`
+  array (`[]` when there are none), a string `id` and `assignee`, and an `assigneeKind`;
+- answer holding records whose `selfAssigned` is a boolean;
+- write every date as an ISO instant with `Z` or an offset;
+- date grants, revisions and revocations at the repository's clock (within 5 minutes), and set
+  `grantedBy`, `revisedBy` and `revokedBy` from the authenticated actor;
+- `await` every `put()`.
+
+## Seeding and tests
+
+Both repositories take `{ clock }`: a function that returns the current time as an ISO instant string with `Z`
+or an offset (the default is `() => new Date().toISOString()`). Anything else it returns, a `Date` included,
+makes every write throw `PolicyClockError`: a configuration error, not a refusal of the grant.
+
+Because a write must be dated near that clock, a seed or a test that needs records dated in the past either
+dates them now, or injects a clock and moves it to when each record says it was written:
+
+```ts
+let now = '2026-08-01T00:00:00.000Z';
+const repository = new InMemoryPolicyRepository({ clock: () => now });
+await repository.put(grantGrantedOnThe1st);
+now = '2026-08-18T00:00:00.000Z';
+await repository.revokeAsEvent(grantGrantedOnThe1st.id, { revokedBy, revokedAt: now });
+now = new Date().toISOString();
+```
+
+Never hand the injected clock to code that serves requests.
 
 **Hosts must set `provenance.grantedBy` from the authenticated actor**, never from client input: the
 package cannot tell a WebID from another IRI. **Decision records are server-side**: they name grants, holders

@@ -4,6 +4,11 @@
 
 Delegation, revocation and write fixes. **Read before upgrading: delegation and write rules change.**
 
+**0.3.0 assumes a clean store: reseed.** Grants written by 0.2.x are not migrated and are not promised to
+read or evaluate. There is no tolerance for stored grants that break the contract: reading one throws
+`AccessContractError`, and one such record makes `allGrants()`, the views and `applyTemplate` throw. What a
+host must do is listed under "Upgrading" at the end.
+
 **Delegation (evaluation).**
 - **A derived grant stands on its own.** Until now a derived grant stopped evaluating when its direct
   parent was revoked or expired. A manager losing a position stripped what they had granted to people
@@ -40,14 +45,23 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
 - **Derived grants are permit-only.** A delegate can pass access on, never block someone. `put()` refuses
   a grant with `derivedFrom` whose effect is not `permit`, new or revised (`'derived-prohibit'`). A derived
   `prohibit` already in a store is ignored at evaluation: it denies nothing and permits nothing, and the
-  decision lists it in `delegations` with `reason: 'derived-prohibit'`. **If you stored derived prohibits,
-  they stop denying on upgrade: re-issue each as a root prohibit.** Root prohibits are unchanged.
+  decision lists it in `delegations` with `reason: 'derived-prohibit'`. Root prohibits are unchanged.
+- **A prohibit that cannot be checked denies.** A root `prohibit` whose resolver condition cannot be
+  evaluated (no resolver registered, or it throws) used to stop denying. It now denies, and the decision
+  lists it in `unresolvedConditions` (it is not in `matchedGrantIds`). A condition that is known to fail
+  still takes the prohibit out. A `permit` with an unresolved condition still grants nothing.
 - **`maxDepth` is an integer >= 1.** `assertAccessGrant` (so every write and every read) refuses a
   delegable grant whose `attenuation.maxDepth` is a string, `NaN`, `Infinity`, a fraction or below 1; such
   a value used to lift the depth cap for everything below. The evaluator also treats one as a broken chain.
 - **Stricter grant shape.** `assertAccessGrant` also requires `conditions` to be an array (use `[]`; a
-  grant without it used to be accepted and then crash evaluation), `delegation.delegable` to be a boolean
-  and `assignee` to be a string. Nothing is normalised: a malformed grant is refused, on write and on read.
+  grant without it used to be accepted and then crash evaluation), `delegation.delegable` to be a boolean,
+  `id` and `assignee` to be non-empty strings, and `derivedFrom` (when present) to carry a `grantId` and an
+  integer `depth` >= 1. Validity bounds are compared as instants, not strings: `from 10:00+05:00, until
+  09:00Z` is a valid window, and one that is empty in time is refused. A malformed grant is refused, on
+  write and on read.
+- **What is checked is what is stored.** Both repositories check and store the grant's plain-JSON copy
+  (new export `storedForm`), never the caller's object: a `toJSON` cannot show one grant to the checks and
+  store another, a `Date` is stored as its ISO string, and a value that does not serialize is refused.
 - **Holding records are taken strictly.** A record whose `selfAssigned` is not a boolean is malformed and
   does not count (it used to count as not self-assigned). **Resolvers must set `selfAssigned` on every record.**
 - **Hosts must set `provenance.grantedBy` from the authenticated actor**, never from client input: the
@@ -69,32 +83,34 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
     `maxDepth` or more attenuation actions. A derived grant only narrows after it is created, whether or
     not its ancestors have ended; root grants are the app's to change;
   - it changes an existing grant without **`provenance.revisedBy` and `provenance.revisedAt`** (new, optional
-    on the contract; the host sets them from the authenticated actor), or `revisedAt` is not **strictly
-    later** than the stored one, or than `grantedAt` on the first revision (`'revision-unattributed'`). A
-    stamp is used once: it cannot be sent again for another change, and it cannot be dropped. Template
-    re-application sets them, so apply a template again with a later `now`;
-  - **a new grant's `grantedAt`, a revision's `revisedAt` or a revocation's `revokedAt` is more than 5
+    on the contract; the host sets them from the authenticated actor), or drops them, or `revisedAt` is
+    earlier than the stored one or than `grantedAt` (`'revision-unattributed'`). A grant can be revised in
+    the instant it was created. Template re-application sets them;
+  - **a new grant's `grantedAt`, a revision's `revisedAt` or a new revocation's `revokedAt` is more than 5
     minutes (`CLOCK_SKEW_MS`) from the repository's clock**: later is `'revision-in-future'`, earlier is
     `'backdated'`. The caller's value is stored as given, never rewritten; it only has to be near the
     clock. Backdating used to let a grant claim it was given while an older holding was in force.
-    `applyTemplate` passes its `now` as `grantedAt`, so a stale `now` is refused. **Importing historical
-    grants through `put()` no longer works**: restore them with `InMemoryPolicyRepository.fromSnapshot`, or
-    write them to the store directly;
+    `applyTemplate` passes its `now` as `grantedAt`, so a stale `now` is refused. **Historical grants
+    cannot be imported through `put()`**: seed with records dated now, or under an injected clock (README,
+    "Seeding and tests");
   - it is derived and not a `permit` (`'derived-prohibit'`);
   - it is new and its id is named as a parent by other grants (`'id-in-use'`);
-  - a date **this write sets or changes** is not an ISO instant with `Z` or an offset
-    (`'invalid-instant'`). A date that is already stored and unchanged is compared, not validated again;
+  - a date is not an ISO instant with `Z` or an offset (`'invalid-instant'`);
   - it is a new derived grant whose parent is not in force by the **repository's clock**, or whose chain
     does not hold (`'delegation-invalid'`).
 
-  Pass `{ clock }` to the repository constructors to set that clock.
+  Pass `{ clock }` to the repository constructors to set that clock. It must return an ISO instant string
+  with `Z` or an offset; anything else (a `Date`, a number, a string without a zone) makes every write throw
+  **`PolicyClockError`**, a configuration error and not a refusal of the grant.
 - **New required method `revokeAsEvent(grantId, revocation)`** on `WritablePolicyRepository`.
   `revokeGrantAsEvent` calls it. It records the revocation in one conditional write, so a concurrent put
-  cannot undo it. Third-party repositories must implement it. It refuses (`GrantWriteError`, nothing
-  recorded, the same in both repositories) a `revokedAt` that is not an ISO instant with `Z` or an offset
-  (`'invalid-instant'`) or that is not within 5 minutes of the repository's clock (`'backdated'`,
-  `'revision-in-future'`): a backdated `revokedAt` used to void grants derived before the revocation was
-  really made. Exported as `revocationRefusal` for third-party repositories.
+  cannot undo it. Third-party repositories must implement it. On a grant that is not revoked yet it refuses
+  (`GrantWriteError`, nothing recorded, the same in both repositories) a `revokedAt` that is not an ISO
+  instant with `Z` or an offset (`'invalid-instant'`) or not within 5 minutes of the repository's clock
+  (`'backdated'`, `'revision-in-future'`): a backdated `revokedAt` used to void grants derived before the
+  revocation was really made. On a grant that is already revoked the stored who and when stay, whenever
+  the call is made: the same revocation again is a no-op, `includeDelegated` widens it, and it never
+  narrows back. Exported as `assertRevocation` and `revocationRefusal` for third-party repositories.
 - **`revoke(grantId)` (hard delete)** answers whether it deleted (`boolean`). It deletes only a grant that
   is neither revoked (`GrantWriteError('revoked')`) nor anybody's parent (`DelegatedGrantsError`, listing
   every descendant, live or void), so deleting and re-creating a parent cannot revive a chain.
@@ -126,7 +142,8 @@ Delegation, revocation and write fixes. **Read before upgrading: delegation and 
 **New exports:**
 - `DelegationChecker`, `delegationVerdict`, `delegationHolds`, `holderCheck`, `MAX_DELEGATION_DEPTH`;
 - `AssigneeKind`, `ASSIGNEE_KINDS`, `Holding`, `HoldingResolver`, `DelegationOutcome`, `DelegationFailure`;
-- `GrantWriteError`, `grantWriteRefusal`, `revocationAfter`, `revocationRefusal`, `CLOCK_SKEW_MS`;
+- `GrantWriteError`, `grantWriteRefusal`, `revocationAfter`, `revocationRefusal`, `assertRevocation`;
+- `CLOCK_SKEW_MS`, `PolicyClockError`, `clockInstant`, `storedForm`;
 - `descendantGrantIds`, `instantTime`, `DelegatedGrantsError`;
 - `AccessRevocation`, `PolicyRepositoryOptions`.
 
@@ -136,15 +153,16 @@ should not rely on the version alone after a revocation on a SPARQL store, and s
 on revoke. This was already true before this release; it is not a regression. On a transactional store
 the write and the bump are one transaction.
 
-**Upgrading stored data.** Namespace, term and shape IRIs are unchanged, and well-formed grants written
-by 0.2.x read as before. Stored grants that break the new rules (for example a depth that is not the
-parent's + 1) now evaluate as void. Check for these before upgrading:
-- **Dates without a zone.** 0.2.x accepted `grantedAt` and validity dates such as `2026-08-01T00:00:00`.
-  They still read and evaluate, and such a grant can still be revised (narrowed, given an `assigneeKind`,
-  re-applied from a template) as long as the write leaves those dates as they are. A date the write sets
-  or changes must carry `Z` or an offset; `grantedAt` itself can never change, so it keeps its old spelling.
-- **Malformed grants no longer read.** A grant without `conditions`, with a non-integer `maxDepth`, a
-  non-boolean `delegable` or a non-string `assignee` is refused by `deserializeGrant`, so
-  `LinkedPolicyRepository` fails to read it (fail closed) and `fromSnapshot` refuses the snapshot. Repair
-  such payloads in the store before upgrading.
-- **Derived prohibits** stop denying (see above).
+**Upgrading.** Namespace, term and shape IRIs are unchanged, but 0.3.0 does not promise to read
+0.2.x data: **start from a clean store and reseed.** A host must:
+- write derived grants as `permit` only; prohibits are root grants;
+- give every delegable grant an integer `maxDepth` >= 1 and a boolean `delegable`;
+- give every grant a `conditions` array (`[]` when there are none), a string `id` and `assignee`, and an
+  `assigneeKind`;
+- answer holding records whose `selfAssigned` is a boolean;
+- write every date as an ISO instant with `Z` or an offset (0.2.x accepted dates without a zone; they are
+  refused on every write now);
+- date grants, revisions and revocations at the repository's clock (within 5 minutes), and set
+  `grantedBy`, `revisedBy` and `revokedBy` from the authenticated actor;
+- `await` every `put()`;
+- seed with records dated now, or under an injected `{ clock }` (README, "Seeding and tests").

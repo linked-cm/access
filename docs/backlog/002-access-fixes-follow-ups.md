@@ -68,24 +68,22 @@ Found during [report 002](../reports/002-access-fixes.md). None blocks the relea
   same value with its keys in another order is `derivation-changed`, and the same instant spelled
   differently (`…:00Z` for `…:00.000Z`) is `immutable-changed`. Both fail closed. Compare `derivedFrom` by
   field and immutable instants by time.
-- [ ] **A revision stamp ahead of the clock holds later revisions back, for at most the skew.** A
+- [ ] **A revision stamp ahead of the clock holds earlier-dated revisions back, for at most the skew.** A
   `revisedAt` up to 5 minutes ahead of the repository's clock is accepted (hosts' clocks differ). Until
-  the clock passes it, a revision stamped "now" is not strictly later and is refused
+  the clock reaches it, a revision stamped "now" is earlier than the stored one and is refused
   (`revision-unattributed`). It ends by itself after at most `CLOCK_SKEW_MS`, and only someone who can
-  already write the grant can cause it. Closing it means either a smaller allowance for `revisedAt` or
-  giving up strict order inside the window: an owner decision.
+  already write the grant can cause it. The same happens when a host's clock steps back. Closing it
+  means a smaller allowance for `revisedAt`, or a per-grant revision counter (a contract change).
 - [ ] **Backdating inside the skew window.** `put()` checks the delegator's holding at the repository's
   clock, and evaluation reads it at the grant's `grantedAt`, which may be up to 5 minutes earlier. A
   holding that changed inside that window (a proper one ended, a self-assigned one began) can still be
   dated to the earlier side. Checking the holding at both instants on write, or flagging by the later
   one, would close it.
-- [ ] **Two revisions of one grant in the same millisecond.** The second is refused
-  (`revision-unattributed`), because a stamp is used once. The caller retries with a later `revisedAt`.
-  A per-grant revision counter would order them without relying on the clock (a contract change).
-- [ ] **Importing historical grants.** `put()` refuses a new grant whose `grantedAt` is not near the
-  clock, so a migration cannot go through it. `InMemoryPolicyRepository.fromSnapshot` restores without
-  write checks; `LinkedPolicyRepository` has no such entry and an import writes the store directly. An
-  explicit, separately authorized import method would close this.
+- [ ] **A dedicated import method for historical grants.** `put()` refuses a new grant whose `grantedAt`
+  is not near the clock, and a grant cannot be created already revised or already revoked with past
+  dates. A seed replays history under an injected clock (create, then revise, then revoke, moving the
+  clock each time). An explicit, separately authorized import that writes a record as it was would
+  replace that.
 - [ ] **SPARQL (not proven either way): a read-back that does not match re-decides on another writer's
   state.** After a conditional update, the repository reads the payload back and, when it differs, runs
   the decision again on what it finds. Whether that can accept a write decided against a state that is
@@ -94,6 +92,28 @@ Found during [report 002](../reports/002-access-fixes.md). None blocks the relea
   `DELETE … INSERT … WHERE` can leave values of an optional or multi-valued property behind (old
   `validFrom`/`validUntil`, actions) when the grant changes shape between the read and the write needs a
   run against Fuseki.
-- [ ] **Malformed payloads already in a store are unreadable.** `deserializeGrant` refuses them, so
-  `LinkedPolicyRepository` cannot read, revoke or delete such a grant (it fails closed, and evaluation for
-  the same assignee raises). A repair tool that lists and fixes them would help an operator.
+- [ ] **No tolerant reads, no repair tool (out by the owner's direction: 0.3.0 assumes a clean store).**
+  Recorded so the behaviour is known: one stored grant that breaks the contract makes
+  `LinkedPolicyRepository.allGrants()` throw `AccessContractError`, and with it the views
+  (`subjectsForTarget`, `grantHistoryForProject`), `previewTemplateApplication` and `applyTemplate`;
+  evaluation for the same assignee throws as well, and the grant cannot be revoked or deleted through
+  the repository. `fromSnapshot` refuses the whole snapshot. If real data ever exists, a tool that lists
+  and repairs such records comes first.
+- [ ] **Template ids can be squatted.** Template grant ids are deterministic
+  (`urn:cn:access:grant:template:<scope>:<assignee>`), and a delegate who can call `put()` with an id of
+  their choice can take one first: a derived grant under the id a later `applyTemplate` for that scope
+  and assignee will use. The application is then a "replace" of a grant it did not create, which `put()` refuses
+  (its `derivedFrom` would change), so the template cannot be applied until someone deals with the squatter. Hosts
+  should not let delegates choose ids; the package could reserve the template id space for root grants.
+- [ ] **SPARQL race behaviour is unverified on a real store.** The concurrency tests in the unit suite
+  run on the transactional in-memory dataset. The conditional-update path (read, `DELETE … INSERT …
+  WHERE`, read back, retry) was last run against Fuseki before the adversarial rounds; the Fuseki suite
+  needs a run with the current rules.
+- [ ] **A stored `grantedAt` that is not a date at all.** The contract only requires `grantedAt` to be
+  present on read. A record whose `grantedAt` does not parse can never be revised (`revisedAt` cannot be
+  compared with it) and never passes the "granted while the parent was in force" check. Requiring an
+  instant in `assertAccessGrant` would turn it into a read error like every other malformed field.
+- [ ] **The `legacy` path (grants without `assigneeKind`) is compatibility for 0.2.x data.** With a clean
+  store nothing writes such a grant: `put()` refuses a new one. The looser holder check, the `legacy`
+  flag on decisions and "a kind may be added later" could all go, and `assigneeKind` become required in
+  the contract.
