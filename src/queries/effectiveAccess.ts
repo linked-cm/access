@@ -7,7 +7,7 @@
  * membership carried it) and revoked grants are excluded from effective
  * access but remain available to history views via `allGrants`.
  */
-import { DelegationChecker, type HoldingResolver, selectorContains } from '../evaluator/evaluator.js';
+import { clockInstant, DelegationChecker, type HoldingResolver, selectorContains } from '../evaluator/evaluator.js';
 import type { AccessGrant, AccessSelector } from '../contracts/access.js';
 import type { WritablePolicyRepository } from '../evaluator/policyRepository.js';
 
@@ -27,7 +27,10 @@ async function liveGrants(
   grants: AccessGrant[],
   holdings?: HoldingResolver,
 ): Promise<AccessGrant[]> {
-  const delegations = new DelegationChecker(repository, repository.now?.() ?? new Date().toISOString(), grants, holdings);
+  // Through the same check as every other clock: a repository whose `now()` is not an instant is a
+  // configuration error (`PolicyClockError`), not a view computed against no time at all.
+  const at = clockInstant(() => (repository.now ? repository.now() : new Date().toISOString()));
+  const delegations = new DelegationChecker(repository, at, grants, holdings);
   const live: AccessGrant[] = [];
   for (const grant of grants) {
     if (!grant.revocation && (await delegations.check(grant)).holds) live.push(grant);

@@ -31,9 +31,9 @@ import { DeleteBuilder } from '@_linked/core/queries/DeleteBuilder';
 import { inTransaction } from '@_linked/core/queries/transactionQuery';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
 import { type AccessGrant, type AccessRevocation, serializeGrant, storedForm } from '../contracts/access.js';
-import { DelegationChecker } from '../evaluator/evaluator.js';
+import { clockInstant, DelegationChecker } from '../evaluator/evaluator.js';
 import {
-  assertRevocation, clockInstant, DelegatedGrantsError, grantWriteRefusal, GrantWriteError, PolicyReadError, revokedIsHistory,
+  assertRevocation, DelegatedGrantsError, grantWriteRefusal, GrantWriteError, PolicyReadError, revokedIsHistory,
   type PolicyRepositoryOptions, revocationAfter, revocationRefusal, type WritablePolicyRepository,
 } from '../evaluator/policyRepository.js';
 import { AccessGrantEntity, PolicyRegistryEntity } from '../shapes/AccessGrantEntity.js';

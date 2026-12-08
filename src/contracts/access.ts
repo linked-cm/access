@@ -295,9 +295,11 @@ export interface AccessDecision {
   /** Every grant that matched, permit or prohibit — the audit trail. */
   matchedGrantIds: string[];
   /**
-   * Resolver conditions that could not be evaluated (kept, never guessed). A `permit` listed here
-   * granted nothing; a `prohibit` listed here DENIED the request (a deny that cannot be checked is
-   * not lifted), though it is not among `matchedGrantIds`.
+   * Resolver conditions that could not be evaluated (kept, never guessed): no resolver, one that
+   * threw, or one that answered anything but `true` or `false`. A grant is listed only when none of
+   * its conditions is known to fail (such a grant is simply out, whatever else could not be checked).
+   * So a `permit` listed here granted nothing, and a `prohibit` listed here DENIED the request (a deny
+   * that cannot be checked is not lifted), though it is not among `matchedGrantIds`.
    */
   unresolvedConditions: Array<{ grantId: string; resolver: string }>;
   /**
@@ -375,6 +377,17 @@ export function cacheExpiry(grants: AccessGrant[], now: string): string | undefi
 
 export class AccessContractError extends Error {}
 
+/** An ISO 8601 instant with a date, a time and `Z` or an offset — anything else is not a date here. */
+const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * The instant's time, or NaN when it is not an ISO instant with `Z` or an offset. A date without a
+ * zone is not an instant: what it means would depend on the time zone of the host that reads it.
+ */
+export function instantTime(value: unknown): number {
+  return typeof value === 'string' && INSTANT.test(value) ? Date.parse(value) : Number.NaN;
+}
+
 export function canonicalSelector(selector: AccessSelector): string {
   switch (selector.kind) {
     case 'workspace': return `workspace:${selector.workspaceId}`;
@@ -424,8 +437,8 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
     throw new AccessContractError(`grant.assigneeKind must be one of ${ASSIGNEE_KINDS.join(', ')}`);
   }
   if (grant.revocation) {
-    if (!grant.revocation.revokedBy || Number.isNaN(Date.parse(grant.revocation.revokedAt))) {
-      throw new AccessContractError('grant.revocation requires revokedBy and an ISO revokedAt');
+    if (!grant.revocation.revokedBy || Number.isNaN(instantTime(grant.revocation.revokedAt))) {
+      throw new AccessContractError('grant.revocation requires revokedBy and a revokedAt that is an ISO instant with Z or an offset');
     }
     if (grant.revocation.includeDelegated !== undefined && typeof grant.revocation.includeDelegated !== 'boolean') {
       throw new AccessContractError('grant.revocation.includeDelegated must be a boolean');
@@ -433,9 +446,9 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
   }
   if (grant.validity) {
     const { from, until } = grant.validity;
-    for (const bound of [from, until]) if (bound !== undefined && Number.isNaN(Date.parse(bound))) throw new AccessContractError('grant.validity bounds must be ISO instants');
+    for (const bound of [from, until]) if (bound !== undefined && Number.isNaN(instantTime(bound))) throw new AccessContractError('grant.validity bounds must be ISO instants with Z or an offset');
     // As instants, never as strings: offsets differ.
-    if (from !== undefined && until !== undefined && !(Date.parse(from) < Date.parse(until))) throw new AccessContractError('grant.validity.from must precede until');
+    if (from !== undefined && until !== undefined && !(instantTime(from) < instantTime(until))) throw new AccessContractError('grant.validity.from must precede until');
   }
   if (grant.delegation !== undefined && (grant.delegation === null || typeof grant.delegation !== 'object' || typeof grant.delegation.delegable !== 'boolean')) {
     throw new AccessContractError('grant.delegation.delegable must be a boolean');
@@ -460,6 +473,10 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
     }
   }
   if (!grant.provenance?.grantedBy || !grant.provenance?.grantedAt) throw new AccessContractError('grant.provenance.grantedBy/grantedAt are required');
+  // Every date is an instant with a zone, on write and on read: no decision may depend on the host's time zone.
+  for (const [name, value] of [['grantedAt', grant.provenance.grantedAt], ['revisedAt', grant.provenance.revisedAt]] as const) {
+    if (value !== undefined && Number.isNaN(instantTime(value))) throw new AccessContractError(`grant.provenance.${name} must be an ISO instant with Z or an offset`);
+  }
   if (!Number.isInteger(grant.policyVersion) || grant.policyVersion < 0) throw new AccessContractError('grant.policyVersion must be a non-negative integer');
 }
 

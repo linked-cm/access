@@ -6,7 +6,7 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
-import type { AccessGrant, AccessRequest, ActionName } from '../contracts/access.js';
+import { AccessContractError, type AccessGrant, type AccessRequest, type ActionName } from '../contracts/access.js';
 import { LinkedPolicyRepository } from '../repository/linkedPolicyRepository.js';
 import { applyTemplate, revokeGrantAsEvent } from '../templates/grantTemplates.js';
 import { AccessEvaluator } from './evaluator.js';
@@ -169,7 +169,7 @@ for (const [name, make] of repositories) {
       expect((await repository.grantById(parent().id))?.provenance.revisedAt).toBe('2026-08-05T00:00:00.000Z');
       // Another change in the same instant is fine.
       await repository.put(revised(until('02'), OWNER, '2026-08-05T00:00:00.000Z'));
-      expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-05')))).toBe('invalid-instant');
+      await expect(Promise.resolve().then(() => repository.put(revised(until('02'), OWNER, '2026-08-05')))).rejects.toBeInstanceOf(AccessContractError);
     });
   });
 }

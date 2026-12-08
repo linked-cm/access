@@ -4,9 +4,9 @@
  * adapter below is both the test double and the EG's snapshot holder (the EG
  * receives `{ policyVersion, grants }` as serialized JSON — decision 2).
  */
-import { AccessContractError, type AccessGrant, type AccessRevocation, deserializeGrant, storedForm } from '../contracts/access.js';
+import { AccessContractError, type AccessGrant, type AccessRevocation, deserializeGrant, instantTime, storedForm } from '../contracts/access.js';
 import {
-  boundedByParent, DelegationChecker, delegationVerdict, holderCheck, type HoldingLookup, type HoldingResolver, instantTime,
+  boundedByParent, clockInstant, DelegationChecker, delegationVerdict, holderCheck, type HoldingLookup, type HoldingResolver,
   selectorContains,
 } from './evaluator.js';
 
@@ -57,7 +57,10 @@ export type GrantWriteRefusal =
   | 'immutable-changed'
   /** A new grant under an id that other grants already name as their parent. */
   | 'id-in-use'
-  /** A date that is not an ISO instant with `Z` or an offset. */
+  /**
+   * A revocation whose `revokedAt` is not an ISO instant with `Z` or an offset (`revokeAsEvent`). A
+   * GRANT with such a date is not a grant at all: the contract refuses it (`AccessContractError`).
+   */
   | 'invalid-instant'
   /** A change that widens a derived grant: after creation it may only narrow. */
   | 'widening-refused'
@@ -88,24 +91,8 @@ export function revokedIsHistory(grantId: string): GrantWriteError {
   return new GrantWriteError('revoked', grantId, `grant ${grantId} is revoked; its record stays as history and is not deleted`);
 }
 
-/**
- * The repository's clock answered something that is not an ISO instant with `Z` or an offset. This
- * is a configuration error of the host, not a refusal of the grant: nothing about the write was
- * judged.
- */
-export class PolicyClockError extends Error {
-  constructor(readonly value: unknown) {
-    super(`[access] the repository clock must return an ISO instant string with Z or an offset (for example new Date().toISOString()); it returned ${typeof value === 'string' ? JSON.stringify(value) : Object.prototype.toString.call(value)}`);
-    this.name = 'PolicyClockError';
-  }
-}
-
-/** Read `clock`, or throw `PolicyClockError`. A `Date` is not accepted: return its `toISOString()`. */
-export function clockInstant(clock: () => string): string {
-  const value: unknown = clock();
-  if (typeof value !== 'string' || Number.isNaN(instantTime(value))) throw new PolicyClockError(value);
-  return value;
-}
+// The clock check lives with the evaluator (which reads a clock too); it is offered from here as well.
+export { clockInstant, PolicyClockError } from './evaluator.js';
 
 /** Options shared by the shipped repositories. */
 export interface PolicyRepositoryOptions {
@@ -189,18 +176,6 @@ function endedAt(grant: AccessGrant, now: string): boolean {
   return Boolean(grant.validity?.until && !(at < Date.parse(grant.validity.until)));
 }
 
-/** The grant's dates that are not ISO instants with `Z` or an offset. */
-function nonInstants(grant: AccessGrant): string[] {
-  const dates: Array<[string, string | undefined]> = [
-    ['validity.from', grant.validity?.from],
-    ['validity.until', grant.validity?.until],
-    ['provenance.grantedAt', grant.provenance.grantedAt],
-    ['revocation.revokedAt', grant.revocation?.revokedAt],
-    ['provenance.revisedAt', grant.provenance.revisedAt],
-  ];
-  return dates.filter(([, value]) => value !== undefined && Number.isNaN(instantTime(value))).map(([name]) => name);
-}
-
 /** JSON with sorted keys, so equal values compare equal whatever order their keys were written in. */
 function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
@@ -260,7 +235,7 @@ function changedIdentity(existing: AccessGrant, grant: AccessGrant): string[] {
  * repository's clock, never the caller's `grantedAt`.
  *
  * - A revoked grant is final.
- * - Dates are ISO instants with `Z` or an offset.
+ * - (Dates are ISO instants with `Z` or an offset: the contract, `assertAccessGrant`, sees to that.)
  * - A NEW grant's `grantedAt`, a revision's `revisedAt` and a new revocation's `revokedAt` are within
  *   `CLOCK_SKEW_MS` of the repository's clock, either way: the caller's value is stored as given, but
  *   it cannot be backdated or future-dated.
@@ -289,10 +264,6 @@ export function grantWriteRefusal(
 ): GrantWriteError | undefined {
   if (existing?.revocation) {
     return new GrantWriteError('revoked', grant.id, `grant ${grant.id} is revoked; a revocation is final, so write a new grant under a new id`);
-  }
-  const badDates = nonInstants(grant);
-  if (badDates.length > 0) {
-    return new GrantWriteError('invalid-instant', grant.id, `grant ${grant.id}: ${badDates.join(', ')} must be ISO instants with Z or an offset`);
   }
   // A write dates itself by the repository's clock, give or take the skew: one revision dated 2999
   // would lock the grant, and a backdated grantedAt or revokedAt would rewrite what held when.

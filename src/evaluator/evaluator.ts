@@ -31,7 +31,7 @@
 import {
   type AccessCondition, type AccessDecision, type AccessGrant, type AccessRequest,
   type AccessSelector, type AssigneeKind, type AuthorizationEvaluationService, canonicalSelector,
-  type DelegationFailure, type DelegationOutcome, type Holding,
+  type DelegationFailure, type DelegationOutcome, type Holding, instantTime,
 } from '../contracts/access.js';
 import type { PolicyRepository } from './policyRepository.js';
 
@@ -46,13 +46,38 @@ export const MAX_DELEGATION_DEPTH = 256;
  */
 export type HoldingResolver = (query: { holder: string; assignee: string; kind?: AssigneeKind }) => Promise<Holding[]>;
 
+/**
+ * A clock answered something that is not an ISO instant with `Z` or an offset. This is a
+ * configuration error of the host, not a refusal or a denial: nothing was judged.
+ */
+export class PolicyClockError extends Error {
+  constructor(readonly value: unknown) {
+    super(`[access] the clock must return an ISO instant string with Z or an offset (for example new Date().toISOString()); it returned ${typeof value === 'string' ? JSON.stringify(value) : Object.prototype.toString.call(value)}`);
+    this.name = 'PolicyClockError';
+  }
+}
+
+/**
+ * Read `clock`, or throw `PolicyClockError` (an error the clock itself throws propagates). A `Date`
+ * is not accepted: return its `toISOString()`. The evaluator, the repositories and the views all
+ * read their clock through this, so no decision ever compares against a time that is not one.
+ */
+export function clockInstant(clock: () => string): string {
+  const value: unknown = clock();
+  if (typeof value !== 'string' || Number.isNaN(instantTime(value))) throw new PolicyClockError(value);
+  return value;
+}
+
 /** Options for the evaluator. */
 export interface AccessEvaluatorOptions {
   /** Memberships and posts from the app, for the holder check of delegated grants. */
   holdings?: HoldingResolver;
 }
 
-/** A condition resolver: true = satisfied, false = failed. Throw = unresolved. */
+/**
+ * A condition resolver: `true` = satisfied, `false` = failed. A throw, or any other answer
+ * (`undefined`, `null`, a string, a number, an object), is UNRESOLVED — never a yes and never a no.
+ */
 export type ConditionResolver = (
   config: Record<string, unknown>,
   request: AccessRequest,
@@ -93,7 +118,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
   ) {}
 
   async evaluate(request: AccessRequest): Promise<AccessDecision> {
-    const evaluatedAt = this.clock();
+    const evaluatedAt = clockInstant(this.clock);
     const policyVersion = await this.repository.policyVersion();
     const membershipIds = request.context.memberships.map(({ id }) => id);
     const candidates = await this.repository.grantsForActor(request.context.actorWebId, membershipIds);
@@ -127,17 +152,19 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       // A delegate can only narrow: every ancestor's conditions bind the request as well.
       // A condition known to fail takes the grant out; one that cannot be checked leaves it unresolved.
       let failed = false;
-      let unresolved = false;
+      const unchecked: string[] = [];
       for (const condition of [...delegation.inherited, ...grant.conditions]) {
         const outcome = await this.evaluateCondition(condition, request);
-        if (outcome.unresolved) {
-          unresolvedConditions.push({ grantId: grant.id, resolver: outcome.unresolved });
-          unresolved = true;
-        } else if (!outcome.satisfied) { failed = true; break; }
+        if (outcome.unresolved) unchecked.push(outcome.unresolved);
+        else if (!outcome.satisfied) { failed = true; break; }
       }
+      // Out for a known reason: nothing about it is reported as unresolved, in whatever order
+      // its conditions stand.
       if (failed) continue;
+      if (unchecked.length === 0) { matched.push(grant); continue; }
       // Fail closed both ways: an unresolved permit grants nothing, an unresolved prohibit denies.
-      if (unresolved) { if (grant.effect !== 'permit') uncheckedProhibit = true; } else matched.push(grant);
+      for (const resolver of unchecked) unresolvedConditions.push({ grantId: grant.id, resolver });
+      if (grant.effect !== 'permit') uncheckedProhibit = true;
     }
 
     const prohibited = uncheckedProhibit || matched.some((grant) => grant.effect === 'prohibit');
@@ -172,7 +199,10 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
         const resolver = this.resolvers[condition.resolver];
         if (!resolver) return { satisfied: false, unresolved: condition.resolver };
         try {
-          return { satisfied: await resolver(condition.config, request) };
+          const answer: unknown = await resolver(condition.config, request);
+          // Only a boolean is an answer: anything else neither satisfies a permit nor lifts a prohibit.
+          if (answer !== true && answer !== false) return { satisfied: false, unresolved: condition.resolver };
+          return { satisfied: answer };
         } catch {
           return { satisfied: false, unresolved: condition.resolver };
         }
@@ -206,14 +236,6 @@ const holdingKey = (holder: string, assignee: string, kind?: AssigneeKind) => JS
 function needsHoldings(parent: AccessGrant, delegator: string): boolean {
   if (parent.assigneeKind === 'person') return false;
   return !(parent.assigneeKind === undefined && delegator === parent.assignee);
-}
-
-/** An ISO 8601 instant with a date, a time and `Z` or an offset — anything else is not a date here. */
-const INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
-
-/** The instant's time, or NaN when it is not an ISO instant with `Z` or an offset. */
-export function instantTime(value: unknown): number {
-  return typeof value === 'string' && INSTANT.test(value) ? Date.parse(value) : Number.NaN;
 }
 
 /**

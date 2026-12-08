@@ -19,6 +19,7 @@ import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
 import {
   AccessContractError, type AccessGrant, type AccessRequest, type ActionName, deserializeGrant, type Holding, serializeGrant,
 } from '../contracts/access.js';
+import { effectiveAccessForActor, subjectsForTarget } from '../queries/effectiveAccess.js';
 import { grantToValues } from '../repository/grantMapping.js';
 import { LinkedPolicyRepository } from '../repository/linkedPolicyRepository.js';
 import { AccessGrantEntity } from '../shapes/AccessGrantEntity.js';
@@ -333,9 +334,8 @@ for (const { name, make, holding: holdingGrants } of kinds) {
         expect(await allowed(repository, HELPER)).toBe(true);
         // The same refusal when a revocation is put directly.
         const put = revised({ ...root(), revocation: { revokedBy: OWNER, revokedAt: revokedAt as string } }, OWNER, NOW);
-        // (The contract itself turns away what is not a date at all.)
-        const aDate = typeof revokedAt === 'string' && !Number.isNaN(Date.parse(revokedAt));
-        expect(await outcome(() => repository.put(put))).toBe(aDate ? expected : 'contract');
+        // (There the contract itself turns away what is not an instant: such a grant is not a grant.)
+        expect(await outcome(() => repository.put(put))).toBe(expected === 'invalid-instant' ? 'contract' : expected);
         expect(await ledger(repository)).toBe(before);
       });
     }
@@ -571,15 +571,53 @@ for (const { name, make, holding: holdingGrants } of kinds) {
       }
     });
 
-    it('a condition that is known to fail still takes the prohibit out, wherever the unresolved one stands', async () => {
+    it('a condition that is known to fail takes the prohibit out, and then nothing is listed as unresolved, in either order', async () => {
       now = NOW;
       const elsewhere = { kind: 'scope' as const, selector: { kind: 'project' as const, projectId: `${PROJECT}-other` } };
-      for (const conditions of [[boundary, elsewhere], [elsewhere, boundary]]) {
+      const notOwner = { kind: 'role' as const, role: 'owner' as const };
+      const vc = { kind: 'resolver' as const, resolver: 'vc' as const, config: {} };
+      for (const conditions of [[boundary, elsewhere], [elsewhere, boundary], [boundary, notOwner], [notOwner, boundary], [vc, boundary, notOwner]]) {
         const repository = make();
         await seeded(repository, permit, deny(conditions));
-        expect((await evaluate(repository, {})).allowed).toBe(true);
+        const decision = await evaluate(repository, {});
+        expect(decision.allowed).toBe(true);
+        expect(decision.unresolvedConditions).toEqual([]);
       }
+      // The same for a permit: out for a known reason, so nothing is reported as unresolved.
+      const conditioned = make();
+      await seeded(conditioned, root({ id: 'urn:grant:bounds:permit', assignee: HELPER, delegation: undefined, conditions: [boundary, notOwner] }));
+      const decision = await evaluate(conditioned, {});
+      expect(decision.allowed).toBe(false);
+      expect(decision.unresolvedConditions).toEqual([]);
+      // Control: with nothing known to fail, every listed prohibit denied the request.
+      const listed = make();
+      await seeded(listed, permit, deny([boundary, vc]));
+      const denied = await evaluate(listed, { vc: async () => true });
+      expect(denied.allowed).toBe(false);
+      expect(denied.unresolvedConditions).toEqual([{ grantId: 'urn:grant:bounds:deny', resolver: 'boundary' }]);
     });
+
+    for (const answer of [undefined, null, 0, '', 'no', 'false', 'true', {}, 1, []] as unknown[]) {
+      it(`a resolver that answers ${answer === undefined ? 'undefined' : JSON.stringify(answer)} has not answered: the prohibit denies, the permit grants nothing`, async () => {
+        now = NOW;
+        const resolvers = { boundary: (async () => answer) as unknown as () => Promise<boolean> };
+        const prohibited = make();
+        await seeded(prohibited, permit, deny([boundary]));
+        const denied = await evaluate(prohibited, resolvers);
+        expect(denied.allowed).toBe(false);
+        expect(denied.unresolvedConditions).toEqual([{ grantId: 'urn:grant:bounds:deny', resolver: 'boundary' }]);
+
+        const permitted = make();
+        await seeded(permitted, root({ id: 'urn:grant:bounds:permit', assignee: HELPER, delegation: undefined, conditions: [boundary] }));
+        const nothing = await evaluate(permitted, resolvers);
+        expect(nothing.allowed).toBe(false);
+        expect(nothing.matchedGrantIds).toEqual([]);
+        expect(nothing.unresolvedConditions).toEqual([{ grantId: 'urn:grant:bounds:permit', resolver: 'boundary' }]);
+        // Control: the booleans decide.
+        expect((await evaluate(permitted, { boundary: async () => true })).allowed).toBe(true);
+        expect((await evaluate(prohibited, { boundary: async () => false })).allowed).toBe(true);
+      });
+    }
 
     it('an unresolved permit still grants nothing', async () => {
       now = NOW;
@@ -617,6 +655,29 @@ for (const { name, make, holding: holdingGrants } of kinds) {
         expect(await outcome(() => repository.put(child({ provenance: { grantedBy: MANAGER, grantedAt: NOW } })))).toBe('ok');
       });
     }
+
+    it('the evaluator and the views read their clock the same way', async () => {
+      now = NOW;
+      const repository = make();
+      // A time-boxed prohibit: against a time that is not one, it used to drop out and the permit won.
+      await seeded(repository,
+        root({ id: 'urn:grant:bounds:permit', assignee: HELPER, delegation: undefined }),
+        root({ id: 'urn:grant:bounds:deny', effect: 'prohibit', assignee: HELPER, delegation: undefined, validity: { until: '2027-01-01T00:00:00.000Z' } }));
+      const evaluateAt = (evaluatorClock: () => unknown) => new AccessEvaluator(repository, {}, evaluatorClock as () => string).evaluate(request(HELPER));
+      expect((await evaluateAt(() => NOW)).allowed).toBe(false);
+      expect((await evaluateAt(() => '2026-10-01T02:00:00+02:00')).allowed).toBe(false);
+      for (const [, broke] of broken) expect(await outcome(() => evaluateAt(broke))).toBe('clock');
+      // A clock that throws: its own error.
+      await expect(evaluateAt(() => { throw new RangeError('clock down'); })).rejects.toBeInstanceOf(RangeError);
+
+      // The views, over a repository whose now() is not an instant.
+      for (const [, broke] of broken) {
+        const view = Object.assign(Object.create(repository) as WritablePolicyRepository, { now: broke as () => string });
+        expect(await outcome(() => effectiveAccessForActor(view, { actorWebId: HELPER, membershipIds: [] }))).toBe('clock');
+        expect(await outcome(() => subjectsForTarget(view, { kind: 'project', projectId: PROJECT }))).toBe('clock');
+      }
+      expect(await outcome(() => effectiveAccessForActor(repository, { actorWebId: HELPER, membershipIds: [] }))).toBe('ok');
+    });
 
     it('an instant with an offset is fine', async () => {
       const repository = make({ clock: () => '2026-10-01T02:00:00+02:00' });
@@ -847,5 +908,40 @@ describe('the system clock: a grant is revised right after it is created', () =>
       if (result !== 'ok') refused.push(result);
     }
     expect(refused).toEqual([]);
+  });
+});
+
+describe('a date without a zone is not read', () => {
+  const zoneless = '2026-10-01T02:00:00';
+  const variants: Array<[string, (grant: AccessGrant) => AccessGrant]> = [
+    ['validity.until', (grant) => ({ ...grant, validity: { until: zoneless } })],
+    ['validity.from', (grant) => ({ ...grant, validity: { from: zoneless } })],
+    ['provenance.grantedAt', (grant) => ({ ...grant, provenance: { ...grant.provenance, grantedAt: zoneless } })],
+    ['provenance.revisedAt', (grant) => ({ ...grant, provenance: { ...grant.provenance, revisedBy: OWNER, revisedAt: zoneless } })],
+    ['revocation.revokedAt', (grant) => ({ ...grant, revocation: { revokedBy: OWNER, revokedAt: zoneless } })],
+    ['a date only', (grant) => ({ ...grant, validity: { until: '2026-10-01' } })],
+  ];
+  for (const [field, breakIt] of variants) {
+    it(`${field}: refused when deserialized, in a snapshot, and when put (both repositories)`, async () => {
+      now = NOW;
+      const grant = breakIt(root({ provenance: { grantedBy: OWNER, grantedAt: NOW } }));
+      expect(() => deserializeGrant(JSON.stringify(grant))).toThrow(AccessContractError);
+      expect(() => serializeGrant(grant)).toThrow(AccessContractError);
+      expect(() => InMemoryPolicyRepository.fromSnapshot({ policyVersion: 1, grants: [JSON.stringify(grant)] }, { clock })).toThrow(AccessContractError);
+      for (const { make } of kinds) {
+        const repository = make();
+        expect(await outcome(() => repository.put(grant))).toBe('contract');
+        expect(await ledger(repository)).toBe('[]');
+      }
+    });
+  }
+
+  it('control: the same dates with a zone read, and the decision is the same whatever the host time zone', async () => {
+    now = '2026-10-01T01:00:00.000Z';
+    for (const until of ['2026-10-01T02:00:00Z', '2026-10-01T04:00:00+02:00']) {
+      const grant = root({ assignee: HELPER, delegation: undefined, validity: { until } });
+      const repository = InMemoryPolicyRepository.fromSnapshot({ policyVersion: 1, grants: [serializeGrant(grant)] }, { clock });
+      expect(await allowed(repository, HELPER)).toBe(true);
+    }
   });
 });

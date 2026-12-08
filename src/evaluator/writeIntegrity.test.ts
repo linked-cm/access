@@ -11,7 +11,7 @@
  */
 import { describe, expect, it } from '@jest/globals';
 import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
-import { type AccessGrant, type AccessRequest, serializeGrant } from '../contracts/access.js';
+import { AccessContractError, type AccessGrant, type AccessRequest, serializeGrant } from '../contracts/access.js';
 import { grantToValues } from '../repository/grantMapping.js';
 import { AccessGrantEntity } from '../shapes/AccessGrantEntity.js';
 import { LinkedPolicyRepository } from '../repository/linkedPolicyRepository.js';
@@ -144,11 +144,12 @@ for (const [name, make] of repositories) {
   });
 
   describe(`${name}: dates are instants`, () => {
-    it('refuses dates without Z or an offset', async () => {
+    it('refuses dates without Z or an offset: such a grant is not a grant', async () => {
       now = '2026-08-01T00:00:00.000Z';
       const repository = make();
-      expect(await code(() => repository.put(parent({ validity: { until: '2026-09-01T00:00:00' } })))).toBe('invalid-instant');
-      expect(await code(() => repository.put(parent({ provenance: { grantedBy: OWNER, grantedAt: '2026-07-01T00:00:00' } })))).toBe('invalid-instant');
+      expect(await failure(() => repository.put(parent({ validity: { until: '2026-09-01T00:00:00' } })))).toBeInstanceOf(AccessContractError);
+      expect(await failure(() => repository.put(parent({ provenance: { grantedBy: OWNER, grantedAt: '2026-07-01T00:00:00' } })))).toBeInstanceOf(AccessContractError);
+      expect(await repository.allGrants()).toEqual([]);
       await seeded(repository, parent({ validity: { until: '2026-09-01T00:00:00+02:00' } }));
     });
 
