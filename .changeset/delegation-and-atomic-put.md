@@ -48,17 +48,22 @@ host must do is listed under "Upgrading" at the end.
   decision lists it in `delegations` with `reason: 'derived-prohibit'`. Root prohibits are unchanged.
 - **A prohibit that cannot be checked denies.** A root `prohibit` whose resolver condition cannot be
   evaluated (no resolver registered, or it throws) used to stop denying. It now denies, and the decision
-  lists it in `unresolvedConditions` (it is not in `matchedGrantIds`). A condition that is known to fail
-  still takes the prohibit out. A `permit` with an unresolved condition still grants nothing.
+  lists it in `unresolvedConditions` (it is not in `matchedGrantIds`). A `permit` with an unresolved
+  condition still grants nothing. **A resolver must answer strictly `true` or `false`**: any other answer
+  (`undefined`, `null`, `0`, `"no"`, `{}`, `1`) is unresolved, where it used to count as a no or a yes. A
+  grant with a condition that is known to fail is out, in whatever order its conditions stand, and is then
+  not listed as unresolved: every prohibit in `unresolvedConditions` denied the request.
 - **`maxDepth` is an integer >= 1.** `assertAccessGrant` (so every write and every read) refuses a
   delegable grant whose `attenuation.maxDepth` is a string, `NaN`, `Infinity`, a fraction or below 1; such
   a value used to lift the depth cap for everything below. The evaluator also treats one as a broken chain.
 - **Stricter grant shape.** `assertAccessGrant` also requires `conditions` to be an array (use `[]`; a
   grant without it used to be accepted and then crash evaluation), `delegation.delegable` to be a boolean,
   `id` and `assignee` to be non-empty strings, and `derivedFrom` (when present) to carry a `grantId` and an
-  integer `depth` >= 1. Validity bounds are compared as instants, not strings: `from 10:00+05:00, until
-  09:00Z` is a valid window, and one that is empty in time is refused. A malformed grant is refused, on
-  write and on read.
+  integer `depth` >= 1. **Every date on a grant must be an ISO instant with `Z` or an offset**
+  (`grantedAt`, `revisedAt`, validity bounds, `revokedAt`): a date without a zone is refused by the
+  contract on write and on read (`AccessContractError`), so no decision depends on a host's time zone.
+  Validity bounds are compared as instants, not strings: `from 10:00+05:00, until 09:00Z` is a valid
+  window, and one that is empty in time is refused. A malformed grant is refused, on write and on read.
 - **What is checked is what is stored.** Both repositories check and store the grant's plain-JSON copy
   (new export `storedForm`), never the caller's object: a `toJSON` cannot show one grant to the checks and
   store another, a `Date` is stored as its ISO string, and a value that does not serialize is refused.
@@ -95,18 +100,19 @@ host must do is listed under "Upgrading" at the end.
     "Seeding and tests");
   - it is derived and not a `permit` (`'derived-prohibit'`);
   - it is new and its id is named as a parent by other grants (`'id-in-use'`);
-  - a date is not an ISO instant with `Z` or an offset (`'invalid-instant'`);
   - it is a new derived grant whose parent is not in force by the **repository's clock**, or whose chain
     does not hold (`'delegation-invalid'`).
 
   Pass `{ clock }` to the repository constructors to set that clock. It must return an ISO instant string
   with `Z` or an offset; anything else (a `Date`, a number, a string without a zone) makes every write throw
-  **`PolicyClockError`**, a configuration error and not a refusal of the grant.
+  **`PolicyClockError`**, a configuration error and not a refusal of the grant. The evaluator's clock and
+  the views go through the same check, so an evaluation never compares against a time that is not one.
 - **New required method `revokeAsEvent(grantId, revocation)`** on `WritablePolicyRepository`.
   `revokeGrantAsEvent` calls it. It records the revocation in one conditional write, so a concurrent put
   cannot undo it. Third-party repositories must implement it. On a grant that is not revoked yet it refuses
   (`GrantWriteError`, nothing recorded, the same in both repositories) a `revokedAt` that is not an ISO
-  instant with `Z` or an offset (`'invalid-instant'`) or not within 5 minutes of the repository's clock
+  instant with `Z` or an offset (`'invalid-instant'`, the only place that code is used: a grant with such a
+  date is an `AccessContractError`) or not within 5 minutes of the repository's clock
   (`'backdated'`, `'revision-in-future'`): a backdated `revokedAt` used to void grants derived before the
   revocation was really made. On a grant that is already revoked the stored who and when stay, whenever
   the call is made: the same revocation again is a no-op, `includeDelegated` widens it, and it never
@@ -161,7 +167,8 @@ the write and the bump are one transaction.
   `assigneeKind`;
 - answer holding records whose `selfAssigned` is a boolean;
 - write every date as an ISO instant with `Z` or an offset (0.2.x accepted dates without a zone; they are
-  refused on every write now);
+  refused on write and on read now);
+- return strictly `true` or `false` from condition resolvers, and an ISO instant string from every clock;
 - date grants, revisions and revocations at the repository's clock (within 5 minutes), and set
   `grantedBy`, `revisedBy` and `revokedBy` from the authenticated actor;
 - `await` every `put()`;

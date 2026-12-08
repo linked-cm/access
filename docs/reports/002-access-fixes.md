@@ -493,6 +493,43 @@ $ npm pack --dry-run       total files: 78, package size: 89.3 kB    [exit 0, 0.
 Fuseki: not run in this round
 ```
 
+### Addendum: third adversarial round
+
+The re-check held the six claims of the second round and found four small items.
+
+- **Resolver answers that are not booleans.** `undefined`, `null`, `0` and `''` lifted a prohibit, and
+  `"no"`, `"false"`, `{}` and `1` satisfied a permit. Only `true` and `false` are answers now; anything
+  else is unresolved, so a prohibit denies and a permit grants nothing.
+- **The evaluator's clock was not validated.** Against `undefined`, `"garbage"` or a number, a time-boxed
+  prohibit dropped out and the permit won. The evaluator and the views read their clock through the same
+  check as the repositories (`PolicyClockError`; an error the clock throws propagates). The check moved
+  to the evaluator module and is still exported from the repository module.
+- **`unresolvedConditions` depended on the order of conditions.** A grant taken out by a condition that
+  is known to fail is no longer listed, wherever the unresolved condition stands. Every prohibit listed
+  there denied the request; the contract comment says so.
+- **Dates without a zone were still read.** `assertAccessGrant` uses the strict instant parser for
+  `grantedAt`, `revisedAt`, validity bounds and `revokedAt`, so a snapshot or a stored payload with a
+  zone-less date is refused, and no decision can depend on the host's time zone.
+
+**What happened to `invalid-instant`.** A grant with a date that is not an instant is now an
+`AccessContractError` everywhere (put, read, snapshot), so `put()` no longer answers `invalid-instant`.
+The code remains for one case: `revokeAsEvent` given a `revokedAt` that is not an instant (a revocation
+is not a grant, and its date is only judged when it will be stored).
+
+Tests: 29 more in `src/evaluator/writeBounds.test.ts`, on both repositories. Of the round's 42 probes,
+34 pass; the 8 that fail are the ones written to assert the old behaviour (the non-boolean, listing and
+evaluator-clock findings, and three that expect `invalid-instant` from `put()`).
+
+**Gate:**
+
+```
+$ npm run typecheck        [exit 0, 1.4s]
+$ npm test                 Tests: 4 skipped, 391 passed, 395 total   [exit 0, 2.8s]
+$ npm run build            ✔ Build successful with warnings (the known @jest/globals warning)  [exit 0, 2.2s]
+$ npm pack --dry-run       total files: 78, package size: 90.5 kB    [exit 0, 0.3s]
+Fuseki: not run in this round
+```
+
 ## Details
 
 - **Why the old put stripped links.** Core 3 compiles a typed delete by id to

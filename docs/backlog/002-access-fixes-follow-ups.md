@@ -109,10 +109,6 @@ Found during [report 002](../reports/002-access-fixes.md). None blocks the relea
   run on the transactional in-memory dataset. The conditional-update path (read, `DELETE … INSERT …
   WHERE`, read back, retry) was last run against Fuseki before the adversarial rounds; the Fuseki suite
   needs a run with the current rules.
-- [ ] **A stored `grantedAt` that is not a date at all.** The contract only requires `grantedAt` to be
-  present on read. A record whose `grantedAt` does not parse can never be revised (`revisedAt` cannot be
-  compared with it) and never passes the "granted while the parent was in force" check. Requiring an
-  instant in `assertAccessGrant` would turn it into a read error like every other malformed field.
 - [ ] **The `legacy` path (grants without `assigneeKind`) is compatibility for 0.2.x data.** With a clean
   store nothing writes such a grant: `put()` refuses a new one. The looser holder check, the `legacy`
   flag on decisions and "a kind may be added later" could all go, and `assigneeKind` become required in

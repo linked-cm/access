@@ -64,8 +64,10 @@ along the whole chain, at every evaluation and when it is written:
 - **What is checked is what is stored.** Both repositories check and store the grant's plain-JSON copy, never
   the caller's object. `InMemoryPolicyRepository` also answers copies: changing a grant you put or read changes
   nothing in the store.
-- **Deny fails closed.** A `prohibit` whose resolver condition cannot be checked (no resolver, or it throws)
-  denies, and the decision lists it in `unresolvedConditions`. A `permit` in that state grants nothing.
+- **Deny fails closed.** A `prohibit` whose resolver condition cannot be checked denies, and the decision lists
+  it in `unresolvedConditions`; a `permit` in that state grants nothing. "Cannot be checked" means no resolver,
+  one that throws, or one that answers anything but `true` or `false` (`undefined`, `"no"`, `1`, …). A grant
+  with a condition that is known to fail is simply out, and is not listed.
 
 ## Upgrading to 0.3.0
 
@@ -76,16 +78,19 @@ read; one stored grant that breaks the contract makes reads of it throw `AccessC
 - give every delegable grant an integer `maxDepth` >= 1, a boolean `delegable`, and every grant a `conditions`
   array (`[]` when there are none), a string `id` and `assignee`, and an `assigneeKind`;
 - answer holding records whose `selfAssigned` is a boolean;
-- write every date as an ISO instant with `Z` or an offset;
+- write every date as an ISO instant with `Z` or an offset: a grant with any other date is refused by the
+  contract, on write and on read, so no decision depends on a host's time zone;
+- return strictly `true` or `false` from condition resolvers;
 - date grants, revisions and revocations at the repository's clock (within 5 minutes), and set
   `grantedBy`, `revisedBy` and `revokedBy` from the authenticated actor;
 - `await` every `put()`.
 
 ## Seeding and tests
 
-Both repositories take `{ clock }`: a function that returns the current time as an ISO instant string with `Z`
-or an offset (the default is `() => new Date().toISOString()`). Anything else it returns, a `Date` included,
-makes every write throw `PolicyClockError`: a configuration error, not a refusal of the grant.
+Both repositories take `{ clock }`, and the evaluator takes one as its third argument: a function that returns
+the current time as an ISO instant string with `Z` or an offset (the default is `() => new Date().toISOString()`).
+Anything else it returns, a `Date` included, throws `PolicyClockError` from every write, every evaluation and
+every view: a configuration error, not a refusal or a denial. An error the clock itself throws propagates.
 
 Because a write must be dated near that clock, a seed or a test that needs records dated in the past either
 dates them now, or injects a clock and moves it to when each record says it was written:
