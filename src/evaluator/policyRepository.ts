@@ -4,7 +4,7 @@
  * adapter below is both the test double and the EG's snapshot holder (the EG
  * receives `{ policyVersion, grants }` as serialized JSON — decision 2).
  */
-import { AccessContractError, type AccessGrant, type AccessRevocation, assertAccessGrant, deserializeGrant } from '../contracts/access.js';
+import { AccessContractError, type AccessGrant, type AccessRevocation, deserializeGrant, storedForm } from '../contracts/access.js';
 import {
   boundedByParent, DelegationChecker, delegationVerdict, holderCheck, type HoldingLookup, type HoldingResolver, instantTime,
   selectorContains,
@@ -63,7 +63,7 @@ export type GrantWriteRefusal =
   | 'widening-refused'
   /**
    * A change to an existing grant without `provenance.revisedBy`/`revisedAt`, or whose `revisedAt` is
-   * not strictly later than the stored one (or than `grantedAt` on the first revision).
+   * earlier than the stored one (or than `grantedAt`).
    */
   | 'revision-unattributed'
   /** A `revisedAt`, a new grant's `grantedAt` or a `revokedAt` beyond the repository's clock plus `CLOCK_SKEW_MS`. */
@@ -88,9 +88,33 @@ export function revokedIsHistory(grantId: string): GrantWriteError {
   return new GrantWriteError('revoked', grantId, `grant ${grantId} is revoked; its record stays as history and is not deleted`);
 }
 
+/**
+ * The repository's clock answered something that is not an ISO instant with `Z` or an offset. This
+ * is a configuration error of the host, not a refusal of the grant: nothing about the write was
+ * judged.
+ */
+export class PolicyClockError extends Error {
+  constructor(readonly value: unknown) {
+    super(`[access] the repository clock must return an ISO instant string with Z or an offset (for example new Date().toISOString()); it returned ${typeof value === 'string' ? JSON.stringify(value) : Object.prototype.toString.call(value)}`);
+    this.name = 'PolicyClockError';
+  }
+}
+
+/** Read `clock`, or throw `PolicyClockError`. A `Date` is not accepted: return its `toISOString()`. */
+export function clockInstant(clock: () => string): string {
+  const value: unknown = clock();
+  if (typeof value !== 'string' || Number.isNaN(instantTime(value))) throw new PolicyClockError(value);
+  return value;
+}
+
 /** Options shared by the shipped repositories. */
 export interface PolicyRepositoryOptions {
-  /** The repository's own clock (ISO instants) for write-time checks; never the caller's data. */
+  /**
+   * The repository's own clock for write-time checks; never the caller's data. It must return an ISO
+   * instant string with `Z` or an offset (the default is `new Date().toISOString()`); anything else,
+   * a `Date` included, makes every write throw `PolicyClockError`. Tests and seeding scripts inject
+   * one to write records dated in the past.
+   */
   clock?: () => string;
   /** Where memberships and posts come from, for the holder check of new derived grants. */
   holdings?: HoldingResolver;
@@ -127,25 +151,32 @@ function outsideClock(value: string, now: string): 'revision-in-future' | 'backd
   return undefined;
 }
 
-/**
- * Why `revocation` may not be recorded on `grantId` at `now` (the repository's clock): `revokedAt`
- * must be an ISO instant with `Z` or an offset, within `CLOCK_SKEW_MS` of the clock. A backdated
- * `revokedAt` would void grants derived before the revocation was really made — a cascade nobody
- * asked for. Throws `AccessContractError` for a revocation that is not one at all.
- */
-export function revocationRefusal(grantId: string, revocation: AccessRevocation, now: string): GrantWriteError | undefined {
+/** Throws `AccessContractError` for a revocation that is not one at all (no `revokedBy`, a non-boolean flag). */
+export function assertRevocation(revocation: AccessRevocation): void {
   if (!revocation || typeof revocation !== 'object' || typeof revocation.revokedBy !== 'string' || !revocation.revokedBy) {
     throw new AccessContractError('a revocation requires revokedBy');
   }
   if (revocation.includeDelegated !== undefined && typeof revocation.includeDelegated !== 'boolean') {
     throw new AccessContractError('revocation.includeDelegated must be a boolean');
   }
+}
+
+/**
+ * Why `revocation` may not be recorded on `grant` at `now` (the repository's clock). Only a
+ * revocation that will be STORED is judged — on a grant that is not revoked yet: its `revokedAt` must
+ * be an ISO instant with `Z` or an offset, within `CLOCK_SKEW_MS` of the clock (a backdated one would
+ * void grants derived before the revocation was really made). On a grant that is already revoked the
+ * stored who and when stay, so the incoming date is not looked at: sending the same revocation again
+ * changes nothing, and `includeDelegated` widens it, whenever that happens.
+ */
+export function revocationRefusal(grant: AccessGrant, revocation: AccessRevocation, now: string): GrantWriteError | undefined {
+  if (grant.revocation) return undefined;
   if (Number.isNaN(instantTime(revocation.revokedAt))) {
-    return new GrantWriteError('invalid-instant', grantId, `grant ${grantId}: revocation.revokedAt must be an ISO instant with Z or an offset`);
+    return new GrantWriteError('invalid-instant', grant.id, `grant ${grant.id}: revocation.revokedAt must be an ISO instant with Z or an offset`);
   }
   const outside = outsideClock(revocation.revokedAt, now);
   if (outside) {
-    return new GrantWriteError(outside, grantId, `grant ${grantId}: revocation.revokedAt is ${outside === 'backdated' ? 'earlier' : 'later'} than the repository's clock allows`);
+    return new GrantWriteError(outside, grant.id, `grant ${grant.id}: revocation.revokedAt is ${outside === 'backdated' ? 'earlier' : 'later'} than the repository's clock allows`);
   }
   return undefined;
 }
@@ -158,20 +189,16 @@ function endedAt(grant: AccessGrant, now: string): boolean {
   return Boolean(grant.validity?.until && !(at < Date.parse(grant.validity.until)));
 }
 
-/**
- * The grant's dates that are not ISO instants with `Z` or an offset. Only dates this write sets or
- * changes are checked: a date that is already stored, unchanged, is compared and not re-validated, so
- * a grant written before the rule (a `grantedAt` without a zone) can still be revised.
- */
-function nonInstants(grant: AccessGrant, existing?: AccessGrant): string[] {
-  const dates: Array<[string, string | undefined, string | undefined]> = [
-    ['validity.from', grant.validity?.from, existing?.validity?.from],
-    ['validity.until', grant.validity?.until, existing?.validity?.until],
-    ['provenance.grantedAt', grant.provenance.grantedAt, existing?.provenance.grantedAt],
-    ['revocation.revokedAt', grant.revocation?.revokedAt, existing?.revocation?.revokedAt],
-    ['provenance.revisedAt', grant.provenance.revisedAt, existing?.provenance.revisedAt],
+/** The grant's dates that are not ISO instants with `Z` or an offset. */
+function nonInstants(grant: AccessGrant): string[] {
+  const dates: Array<[string, string | undefined]> = [
+    ['validity.from', grant.validity?.from],
+    ['validity.until', grant.validity?.until],
+    ['provenance.grantedAt', grant.provenance.grantedAt],
+    ['revocation.revokedAt', grant.revocation?.revokedAt],
+    ['provenance.revisedAt', grant.provenance.revisedAt],
   ];
-  return dates.filter(([, value, stored]) => value !== undefined && value !== stored && Number.isNaN(instantTime(value))).map(([name]) => name);
+  return dates.filter(([, value]) => value !== undefined && Number.isNaN(instantTime(value))).map(([name]) => name);
 }
 
 /** JSON with sorted keys, so equal values compare equal whatever order their keys were written in. */
@@ -232,20 +259,20 @@ function changedIdentity(existing: AccessGrant, grant: AccessGrant): string[] {
  * undefined when it may. `lookup` must already hold the new grant's ancestors; `now` is the
  * repository's clock, never the caller's `grantedAt`.
  *
- * - Dates this write sets or changes are ISO instants with `Z` or an offset.
- * - A NEW grant's `grantedAt`, a revision's `revisedAt` and a revocation's `revokedAt` are within
+ * - A revoked grant is final.
+ * - Dates are ISO instants with `Z` or an offset.
+ * - A NEW grant's `grantedAt`, a revision's `revisedAt` and a new revocation's `revokedAt` are within
  *   `CLOCK_SKEW_MS` of the repository's clock, either way: the caller's value is stored as given, but
  *   it cannot be backdated or future-dated.
  * - A derived grant is a `permit`: a delegate can pass access on, never block someone.
- * - A revoked grant is final.
  * - Who holds a grant and where it came from never change once it exists: `assignee`,
  *   `assigneeKind` (one may be added to a grant written before it), `provenance.grantedBy`,
  *   `provenance.grantedAt` and `derivedFrom`. A different holder means a new grant.
  * - A derived grant only NARROWS after it is created (`widenedFields`), whether or not its ancestors
  *   have ended, and still sits inside its parent's record. A root grant is the app's to change.
  * - Every change to an existing grant names who made it and when (`provenance.revisedBy`/`revisedAt`),
- *   and `revisedAt` is strictly later than the stored one (or than `grantedAt` on the first revision):
- *   a stamp cannot be reused for another change, and cannot be dropped.
+ *   and `revisedAt` is no earlier than the stored one (or than `grantedAt`). The stamp is bounded by the
+ *   clock on every change, so one from long ago cannot be sent again; it cannot be dropped either.
  * - A NEW grant says what its assignee is (`assigneeKind`), and may not take an id that other grants
  *   name as their parent (`referenced`): re-creating a deleted parent would revive its chain.
  * - A NEW derived grant needs a parent that is in force now, a delegator who holds it now (by the
@@ -260,19 +287,22 @@ export function grantWriteRefusal(
   holdings?: HoldingLookup,
   referenced = false,
 ): GrantWriteError | undefined {
-  const badDates = nonInstants(grant, existing);
+  if (existing?.revocation) {
+    return new GrantWriteError('revoked', grant.id, `grant ${grant.id} is revoked; a revocation is final, so write a new grant under a new id`);
+  }
+  const badDates = nonInstants(grant);
   if (badDates.length > 0) {
     return new GrantWriteError('invalid-instant', grant.id, `grant ${grant.id}: ${badDates.join(', ')} must be ISO instants with Z or an offset`);
   }
   // A write dates itself by the repository's clock, give or take the skew: one revision dated 2999
   // would lock the grant, and a backdated grantedAt or revokedAt would rewrite what held when.
-  const stampChanged = existing !== undefined
-    && (grant.provenance.revisedAt !== existing.provenance.revisedAt || grant.provenance.revisedBy !== existing.provenance.revisedBy);
+  const revising = existing !== undefined && (
+    grant.provenance.revisedAt !== existing.provenance.revisedAt || grant.provenance.revisedBy !== existing.provenance.revisedBy
+    || changesAnything(existing, grant));
   const claimed: Array<[string, string | undefined]> = [
     ...(!existing ? [['provenance.grantedAt', grant.provenance.grantedAt] as [string, string]] : []),
-    ...(!existing || stampChanged ? [['provenance.revisedAt', grant.provenance.revisedAt] as [string, string | undefined]] : []),
-    ...(grant.revocation && grant.revocation.revokedAt !== existing?.revocation?.revokedAt
-      ? [['revocation.revokedAt', grant.revocation.revokedAt] as [string, string]] : []),
+    ...(!existing || revising ? [['provenance.revisedAt', grant.provenance.revisedAt] as [string, string | undefined]] : []),
+    ...(grant.revocation ? [['revocation.revokedAt', grant.revocation.revokedAt] as [string, string]] : []),
   ];
   for (const code of ['revision-in-future', 'backdated'] as const) {
     const fields = claimed.filter(([, value]) => value !== undefined && outsideClock(value, now) === code).map(([field]) => field);
@@ -282,9 +312,6 @@ export function grantWriteRefusal(
   }
   if (grant.derivedFrom && grant.effect !== 'permit') {
     return new GrantWriteError('derived-prohibit', grant.id, `grant ${grant.id}: a derived grant is always a permit; only a root grant can prohibit`);
-  }
-  if (existing?.revocation) {
-    return new GrantWriteError('revoked', grant.id, `grant ${grant.id} is revoked; a revocation is final, so write a new grant under a new id`);
   }
   if (existing && JSON.stringify(existing.derivedFrom ?? null) !== JSON.stringify(grant.derivedFrom ?? null)) {
     return new GrantWriteError('derivation-changed', grant.id, `grant ${grant.id}: derivedFrom cannot change after the grant is created`);
@@ -303,15 +330,14 @@ export function grantWriteRefusal(
       return new GrantWriteError('delegation-invalid', grant.id, `grant ${grant.id} is outside its parent's record`);
     }
   }
-  if (existing && (stampChanged || changesAnything(existing, grant))) {
+  if (revising) {
     const revisedAt = grant.provenance.revisedAt;
     if (!grant.provenance.revisedBy || !revisedAt) {
       return new GrantWriteError('revision-unattributed', grant.id, `grant ${grant.id}: a change needs provenance.revisedBy and revisedAt (the authenticated actor and the time)`);
     }
-    // Strictly later: the stamp of an earlier revision cannot be sent again for another change.
-    const floor = existing.provenance.revisedAt ?? existing.provenance.grantedAt;
-    if (!(Date.parse(revisedAt) > Date.parse(floor))) {
-      return new GrantWriteError('revision-unattributed', grant.id, `grant ${grant.id}: revisedAt ${revisedAt} is not later than ${floor}`);
+    const floor = existing!.provenance.revisedAt ?? existing!.provenance.grantedAt;
+    if (!(Date.parse(revisedAt) >= Date.parse(floor))) {
+      return new GrantWriteError('revision-unattributed', grant.id, `grant ${grant.id}: revisedAt ${revisedAt} is earlier than ${floor}`);
     }
   }
   if (!existing && !grant.assigneeKind) {
@@ -363,9 +389,11 @@ export interface WritablePolicyRepository extends PolicyRepository {
   /**
    * Record a revocation event on the grant as ONE conditional write (see `revocationAfter`), so a
    * concurrent put cannot undo it. Answers the grant as stored afterwards (undefined if absent).
-   * Refuses (`GrantWriteError`, nothing recorded) a `revokedAt` that is not an ISO instant with `Z` or
-   * an offset (`invalid-instant`) or not within `CLOCK_SKEW_MS` of the repository's clock
-   * (`backdated`, `revision-in-future`) — see `revocationRefusal`.
+   * On a grant that is not revoked yet it refuses (`GrantWriteError`, nothing recorded) a `revokedAt`
+   * that is not an ISO instant with `Z` or an offset (`invalid-instant`) or not within `CLOCK_SKEW_MS`
+   * of the repository's clock (`backdated`, `revision-in-future`) — see `revocationRefusal`. On a grant
+   * that is already revoked the stored who and when stay: the same revocation again is a no-op, and
+   * `includeDelegated` widens it. A widened revocation never narrows back.
    */
   revokeAsEvent(grantId: string, revocation: AccessRevocation): AccessGrant | undefined | Promise<AccessGrant | undefined>;
   /** The repository's clock (ISO instant); the views use it. */
@@ -399,9 +427,9 @@ function copyOf(grant: AccessGrant): AccessGrant {
 }
 
 /**
- * The in-memory adapter. It never shares an object with its callers: a grant is copied when it is
- * put, and every read answers a copy, so changing an object that was passed in or handed out never
- * changes what is stored.
+ * The in-memory adapter. It never shares an object with its callers: what is put is the grant's
+ * plain-JSON copy (`storedForm`), and every read answers a copy, so changing an object that was
+ * passed in or handed out never changes what is stored.
  */
 export class InMemoryPolicyRepository implements WritablePolicyRepository {
   private readonly grants = new Map<string, AccessGrant>();
@@ -426,19 +454,17 @@ export class InMemoryPolicyRepository implements WritablePolicyRepository {
 
   /**
    * Upsert; rejects with `GrantWriteError` (and writes nothing) when `grantWriteRefusal` says no.
-   * Await it: a derived grant may need holdings from the resolver. Everything that is awaited is
-   * fetched first; the grant is then checked against what is stored at that moment and written in
-   * one synchronous step, so a put or a revocation that landed meanwhile is never overwritten.
+   * The grant's plain-JSON copy is what is checked and what is stored. Await it: a derived grant may
+   * need holdings from the resolver. Everything that is awaited is fetched first; the grant is then
+   * checked against what is stored at that moment and written in one synchronous step, so a put or
+   * a revocation that landed meanwhile is never overwritten.
    */
   async put(grant: AccessGrant): Promise<void> {
-    assertAccessGrant(grant);
-    const incoming = copyOf(grant);
-    // The copy is what is stored: it must still be a grant (NaN and the like do not survive JSON).
-    assertAccessGrant(incoming);
-    const checker = new DelegationChecker(this, this.clock(), this.grants.values(), this.options.holdings);
+    const incoming = storedForm(grant);
+    const checker = new DelegationChecker(this, clockInstant(this.clock), this.grants.values(), this.options.holdings);
     if (incoming.derivedFrom) await checker.load(incoming);
     // No await below this line.
-    const now = this.clock();
+    const now = clockInstant(this.clock);
     const existing = this.grants.get(incoming.id);
     const referenced = !existing && [...this.grants.values()].some((other) => other.derivedFrom?.grantId === incoming.id);
     const refusal = grantWriteRefusal(incoming, existing, (grantId) => this.grants.get(grantId), now, checker.holdingLookup, referenced);
@@ -459,15 +485,16 @@ export class InMemoryPolicyRepository implements WritablePolicyRepository {
   }
 
   now(): string {
-    return this.clock();
+    return clockInstant(this.clock);
   }
 
   /** Throws `GrantWriteError` (and records nothing) when `revocationRefusal` says no. */
   revokeAsEvent(grantId: string, revocation: AccessRevocation): AccessGrant | undefined {
-    const refusal = revocationRefusal(grantId, revocation, this.clock());
-    if (refusal) throw refusal;
+    assertRevocation(revocation);
     const grant = this.grants.get(grantId);
     if (!grant) return undefined;
+    const refusal = revocationRefusal(grant, revocation, clockInstant(this.clock));
+    if (refusal) throw refusal;
     const next = revocationAfter(grant, revocation);
     if (!next) return copyOf(grant);
     const revoked = copyOf({ ...grant, revocation: next });

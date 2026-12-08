@@ -219,9 +219,13 @@ export async function applyTemplate(
  *
  * Grants derived from it BEFORE the revocation keep evaluating, bounded by its
  * record, unless the revocation says `includeDelegated: true`: then every grant
- * below it, at any depth, is void. Revoking an already revoked grant changes
- * nothing, except that `includeDelegated` widens a plain revocation (keeping
- * its who/when).
+ * below it, at any depth, is void.
+ *
+ * A first revocation's `revokedAt` must be an ISO instant near the repository's
+ * clock. Revoking an already revoked grant keeps the stored who and when,
+ * whatever the new call says and whenever it is made: the same revocation again
+ * changes nothing, and `includeDelegated` widens a plain one. It never narrows
+ * back.
  */
 export async function revokeGrantAsEvent(
   repository: WritablePolicyRepository,

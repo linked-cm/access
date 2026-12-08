@@ -18,7 +18,6 @@ const REVIEWER = 'https://webid.email/id/reviewer';
 const ADMIN = 'https://webid.email/id/admin';
 const TEAM = 'https://create.now/data/team/editors';
 const NOW = '2026-08-19T10:00:00.000Z';
-const LATER = '2026-08-19T11:00:00.000Z';
 /** The repository's clock: a write dates itself by it, so a later application moves it on. */
 let today = NOW;
 const clock = () => today;
@@ -58,13 +57,12 @@ describe('grant templates (plan T9c matrix)', () => {
     await applyTemplate(repo, applyInput({ refinements: [emailDeny] }));
 
     // Re-apply (template upgrade) WITHOUT carrying the refinement.
-    today = LATER;
-    const preview = await previewTemplateApplication(repo, applyInput({ template: 'mapper', now: LATER }));
+    const preview = await previewTemplateApplication(repo, applyInput({ template: 'mapper' }));
     const kinds = Object.fromEntries(preview.map((change) => [change.kind, change.grant.provenance.basis]));
     expect(kinds['replace']).toBe(`${TEMPLATE_BASIS_PREFIX}mapper`);
     expect(kinds['keep-pinned']).toBe(PINNED_BASIS);
 
-    await applyTemplate(repo, applyInput({ template: 'mapper', now: LATER }));
+    await applyTemplate(repo, applyInput({ template: 'mapper' }));
     // The pinned deny is still enforced: property read stays prohibited.
     const evaluator = new AccessEvaluator(repo, {}, () => NOW);
     const propertyTarget = { kind: 'property', projectId: PROJECT, classIri: 'https://x/Person', propertyIri: 'https://x/email' } as const;
@@ -103,10 +101,11 @@ describe('grant templates (plan T9c matrix)', () => {
     const history = await grantHistoryForProject(repo, PROJECT);
     expect(history.find(({ id }) => id === grantId)?.revocation).toEqual({ revokedBy: ADMIN, revokedAt: NOW });
 
-    // Idempotent: revoking again neither errors nor rewrites.
+    // Idempotent: revoking again neither errors nor rewrites, whenever it is sent and whatever it says.
     const versionAfter = await repo.policyVersion();
-    today = '2026-08-20T00:00:00.000Z';
-    await revokeGrantAsEvent(repo, grantId, { revokedBy: ADMIN, revokedAt: today });
+    today = '2026-09-20T00:00:00.000Z';
+    await revokeGrantAsEvent(repo, grantId, { revokedBy: ADMIN, revokedAt: NOW });
+    await revokeGrantAsEvent(repo, grantId, { revokedBy: ADMIN, revokedAt: '2026-08-20T00:00:00.000Z' });
     expect((await repo.grantById(grantId))?.revocation?.revokedAt).toBe(NOW);
     expect(await repo.policyVersion()).toBe(versionAfter);
   });
@@ -126,8 +125,7 @@ describe('grant templates (plan T9c matrix)', () => {
     expect((await repo.grantById(second))?.revocation).toBeUndefined();
 
     // Applying again replaces the new grant; it does not mint a third.
-    today = LATER;
-    const again = await applyTemplate(repo, applyInput({ now: LATER }));
+    const again = await applyTemplate(repo, applyInput());
     expect(again.map(({ kind, grant }) => [kind, grant.id])).toEqual([['replace', second]]);
     expect((await repo.allGrants()).length).toBe(2);
   });
@@ -135,8 +133,7 @@ describe('grant templates (plan T9c matrix)', () => {
   it('reapplication is deterministic — same ids, replace not duplicate', async () => {
     const repo = new InMemoryPolicyRepository({ clock });
     await applyTemplate(repo, applyInput());
-    today = LATER;
-    const changes = await applyTemplate(repo, applyInput({ now: LATER }));
+    const changes = await applyTemplate(repo, applyInput());
     expect(changes.map(({ kind }) => kind)).toEqual(['replace']);
     expect((await repo.allGrants()).length).toBe(1);
   });

@@ -148,9 +148,30 @@ describe('strict shapes', () => {
     expect(() => assertAccessGrant({ ...base(), delegation: {} })).toThrow(/delegable must be a boolean/);
     expect(() => assertAccessGrant({ ...base(), delegation: null })).toThrow(/delegable must be a boolean/);
     expect(() => assertAccessGrant({ ...base(), assignee: ['https://webid.email/id/u1'] })).toThrow(/assignee/);
+    for (const id of [7, '', undefined, { id: 'urn:grant:1' }]) expect(() => assertAccessGrant({ ...base(), id })).toThrow(/grant.id/);
+    for (const derivedFrom of [{}, null, { grantId: 'urn:grant:0' }, { grantId: 'urn:grant:0', depth: '1' }, { grantId: 'urn:grant:0', depth: 0 }, { grantId: 7, depth: 1 }]) {
+      expect(() => assertAccessGrant({ ...base(), derivedFrom })).toThrow(/derivedFrom/);
+    }
     // Controls.
+    expect(() => assertAccessGrant({ ...base(), derivedFrom: { grantId: 'urn:grant:0', depth: 1 } })).not.toThrow();
     expect(() => assertAccessGrant({ ...base(), conditions: [] })).not.toThrow();
     expect(() => assertAccessGrant({ ...base(), delegation: { delegable: false } })).not.toThrow();
+  });
+});
+
+describe('validity windows are compared as instants', () => {
+  const withWindow = (from: string, until: string) => ({ ...base(), validity: { from, until } });
+
+  it('accepts a real window whose strings sort the other way', () => {
+    // 10:00 at +05:00 is 05:00 UTC, before 09:00 UTC.
+    expect(() => assertAccessGrant(withWindow('2026-10-01T10:00:00+05:00', '2026-10-01T09:00:00Z'))).not.toThrow();
+  });
+
+  it('refuses an empty or inverted window whose strings sort in order', () => {
+    // 09:00 at +05:00 is 04:00 UTC, before 08:00 UTC.
+    expect(() => assertAccessGrant(withWindow('2026-10-01T08:00:00Z', '2026-10-01T09:00:00+05:00'))).toThrow(/must precede/);
+    expect(() => assertAccessGrant(withWindow('2026-10-01T02:00:00+02:00', '2026-10-01T00:00:00Z'))).toThrow(/must precede/);
+    expect(() => assertAccessGrant(withWindow('2026-10-02T00:00:00Z', '2026-10-01T00:00:00Z'))).toThrow(/must precede/);
   });
 });
 

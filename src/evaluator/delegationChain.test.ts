@@ -255,11 +255,15 @@ describe('depth', () => {
     expect(await access(repository)).toEqual({ a: true, b: true, c: false, d: false });
   });
 
-  it('each depth must be its parent\'s plus one: gaps, negatives and fractions are void', async () => {
-    for (const depth of [4, 2, 0, -1, 2.5]) {
+  it('each depth must be its parent\'s plus one: a gap either way is void', async () => {
+    for (const depth of [4, 2, 1]) {
       const repository = stored([...chain().slice(0, 3), grant('d', 'c', depth)]);
       expect({ depth, d: (await access(repository, ['d'])).d }).toEqual({ depth, d: false });
     }
+  });
+
+  it('a depth that is not a whole number >= 1 is not a grant', () => {
+    for (const depth of [0, -1, 2.5]) expect(() => serializeGrant(grant('d', 'c', depth))).toThrow(/derivedFrom/);
   });
 
   it(`a chain deeper than ${MAX_DELEGATION_DEPTH} links is void`, async () => {

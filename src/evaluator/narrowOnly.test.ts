@@ -94,7 +94,6 @@ for (const [name, make] of repositories) {
       const repository = make();
       await seeded(repository, parent());
       await seeded(repository, child());
-      now = '2026-08-01T01:00:00.000Z';
       const widenings: Array<[string, AccessGrant]> = [
         ['an action added', child({ actions: ['documents.read', 'documents.review', 'documents.map'] })],
         ['a broader target', child({ target: { kind: 'project', projectId: PROJECT } })],
@@ -116,7 +115,6 @@ for (const [name, make] of repositories) {
       const repository = make();
       await seeded(repository, parent());
       await seeded(repository, child({ delegation: undefined }));
-      now = '2026-08-01T01:00:00.000Z';
       expect(await code(() => repository.put(revised(child())))).toBe('widening-refused');
     });
 
@@ -125,7 +123,6 @@ for (const [name, make] of repositories) {
       const repository = make();
       await seeded(repository, parent());
       await seeded(repository, child());
-      now = '2026-08-01T01:00:00.000Z';
       await revokeGrantAsEvent(repository, parent().id, { revokedBy: OWNER, revokedAt: now });
       const narrower = revised(child({
         validity: { from: '2026-08-01T12:00:00.000Z', until: '2026-08-02T00:00:00.000Z' },
@@ -157,20 +154,21 @@ for (const [name, make] of repositories) {
       expect((await repository.grantById(parent().id))?.provenance).toEqual({ grantedBy: OWNER, grantedAt: '2026-07-01T00:00:00.000Z', revisedBy: OWNER, revisedAt: now });
     });
 
-    it('each revisedAt is strictly later than the one before, and near the repository clock', async () => {
+    it('revisedAt never goes back, and is near the repository clock', async () => {
       now = '2026-08-05T00:00:00.000Z';
       const repository = make();
       await seeded(repository, parent());
       const until = (day: string) => parent({ validity: { until: `2026-12-${day}T00:00:00.000Z` } });
       await repository.put(revised(until('01'), OWNER, '2026-08-05T00:00:00.000Z'));
-      // The stamp of the first revision, sent again for another change; and one a minute before it.
-      expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-05T00:00:00.000Z')))).toBe('revision-unattributed');
+      // A minute before the stored revision.
       expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-04T23:59:00.000Z')))).toBe('revision-unattributed');
       // Further back than the clock allows.
       expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-04T00:00:00.000Z')))).toBe('backdated');
       // Dropping the stamp is a change too.
       expect(await code(() => repository.put(until('01')))).toBe('revision-unattributed');
       expect((await repository.grantById(parent().id))?.provenance.revisedAt).toBe('2026-08-05T00:00:00.000Z');
+      // Another change in the same instant is fine.
+      await repository.put(revised(until('02'), OWNER, '2026-08-05T00:00:00.000Z'));
       expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-05')))).toBe('invalid-instant');
     });
   });

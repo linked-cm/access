@@ -94,8 +94,6 @@ describeLive('LinkedPolicyRepository on Fuseki', () => {
     today = revocation.revokedAt;
     try { return await repository.revokeAsEvent(grantId, revocation); } finally { today = NOW; }
   };
-  /** A put that lost: to the other writers (`conflict`), or to a revision that already carries its stamp. */
-  const lost = (error: unknown) => error instanceof GrantWriteError && (error.code === 'conflict' || error.code === 'revision-unattributed');
 
   beforeEach(async () => {
     await ds.executeSparqlUpdate('DROP ALL');
@@ -105,8 +103,8 @@ describeLive('LinkedPolicyRepository on Fuseki', () => {
     await seed(chain());
     await Promise.all(Array.from({ length: 10 }, (_, n) =>
       repository.put(grant('a', undefined, 0, { policyVersion: n + 2, provenance: { grantedBy: holder('owner'), grantedAt: '2026-08-01T00:00:00.000Z', revisedBy: holder('owner'), revisedAt: NOW } })).catch((error: unknown) => {
-        // Losing to the other writers is allowed; writing a broken grant is not.
-        if (!lost(error)) throw error;
+        // Losing every retry to the other writers is allowed; writing a broken grant is not.
+        if (!(error instanceof GrantWriteError && error.code === 'conflict')) throw error;
       })));
 
     expect(await ds.count(`SELECT (COUNT(?p) AS ?n) WHERE { <${id('a')}> <${CNACL}payload> ?p }`)).toBe(1);

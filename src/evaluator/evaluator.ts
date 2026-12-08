@@ -11,8 +11,11 @@
  *     hierarchy below) and whose actions include the requested action.
  *  4. Evaluate conditions FAIL-CLOSED: role/scope inline; resolver conditions
  *     consult the registered resolver — an unregistered or failing resolver
- *     leaves the grant UNRESOLVED, which never permits and is recorded on the
- *     decision (the caller can see exactly what could not be checked).
+ *     leaves the grant UNRESOLVED and recorded on the decision (the caller can
+ *     see exactly what could not be checked). An unresolved `permit` never
+ *     permits. An unresolved `prohibit` DENIES: a deny that cannot be checked
+ *     is not a deny that was lifted. (A condition that is known to fail still
+ *     takes the grant out, permit or prohibit.)
  *  5. Enforce delegation at evaluation time, along the WHOLE chain up to the
  *     root (`DelegationChecker`): a derived grant outside any link's bounds
  *     (effect, action, scope, validity, depth, when it was granted) contributes
@@ -99,6 +102,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
     const matched: AccessGrant[] = [];
     const unresolvedConditions: AccessDecision['unresolvedConditions'] = [];
     const delegationOutcomes: DelegationOutcome[] = [];
+    let uncheckedProhibit = false;
 
     for (const grant of candidates) {
       if (!withinValidity(grant, evaluatedAt)) continue;
@@ -121,20 +125,22 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       if (!delegation.holds) continue;
 
       // A delegate can only narrow: every ancestor's conditions bind the request as well.
-      let satisfied = true;
+      // A condition known to fail takes the grant out; one that cannot be checked leaves it unresolved.
+      let failed = false;
+      let unresolved = false;
       for (const condition of [...delegation.inherited, ...grant.conditions]) {
         const outcome = await this.evaluateCondition(condition, request);
         if (outcome.unresolved) {
           unresolvedConditions.push({ grantId: grant.id, resolver: outcome.unresolved });
-          satisfied = false;
-          break;
-        }
-        if (!outcome.satisfied) { satisfied = false; break; }
+          unresolved = true;
+        } else if (!outcome.satisfied) { failed = true; break; }
       }
-      if (satisfied) matched.push(grant);
+      if (failed) continue;
+      // Fail closed both ways: an unresolved permit grants nothing, an unresolved prohibit denies.
+      if (unresolved) { if (grant.effect !== 'permit') uncheckedProhibit = true; } else matched.push(grant);
     }
 
-    const prohibited = matched.some((grant) => grant.effect === 'prohibit');
+    const prohibited = uncheckedProhibit || matched.some((grant) => grant.effect === 'prohibit');
     const permitted = matched.some((grant) => grant.effect === 'permit');
     return {
       allowed: permitted && !prohibited,

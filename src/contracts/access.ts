@@ -198,8 +198,8 @@ export interface AccessProvenance {
   /**
    * Who last changed the grant, and when (an ISO instant with `Z` or an offset). Set by the host from
    * the authenticated actor on every write that changes an existing grant; `grantedBy`/`grantedAt`
-   * keep saying who created it. Each revision's `revisedAt` is strictly later than the one before
-   * (or than `grantedAt`), and within `CLOCK_SKEW_MS` of the repository's clock.
+   * keep saying who created it. Each revision's `revisedAt` is no earlier than the one before (or
+   * than `grantedAt`), and within `CLOCK_SKEW_MS` of the repository's clock.
    */
   revisedBy?: string;
   revisedAt?: string;
@@ -209,7 +209,8 @@ export interface AccessRevocation {
   revokedBy: string;
   /**
    * An ISO instant with `Z` or an offset, within `CLOCK_SKEW_MS` of the repository's clock when it is
-   * recorded: a backdated revocation would void grants derived before it was really made.
+   * first recorded: a backdated revocation would void grants derived before it was really made. Once
+   * stored it stays: sending the revocation again, or widening it with `includeDelegated`, keeps it.
    */
   revokedAt: string;
   /** Also void every grant derived from this one, transitively. Default: they stand on their own. */
@@ -293,7 +294,11 @@ export interface AccessDecision {
   target: AccessSelector;
   /** Every grant that matched, permit or prohibit — the audit trail. */
   matchedGrantIds: string[];
-  /** Resolver conditions that could not be evaluated (kept, never guessed). */
+  /**
+   * Resolver conditions that could not be evaluated (kept, never guessed). A `permit` listed here
+   * granted nothing; a `prohibit` listed here DENIED the request (a deny that cannot be checked is
+   * not lifted), though it is not among `matchedGrantIds`.
+   */
   unresolvedConditions: Array<{ grantId: string; resolver: string }>;
   /**
    * Every DERIVED grant that matched the request before its delegation was checked: whether its
@@ -400,7 +405,7 @@ function assertSelector(value: unknown, path: string): asserts value is AccessSe
 export function assertAccessGrant(value: unknown): asserts value is AccessGrant {
   const grant = value as AccessGrant;
   if (!grant || typeof grant !== 'object') throw new AccessContractError('grant is not an object');
-  if (!grant.id) throw new AccessContractError('grant.id is required');
+  if (typeof grant.id !== 'string' || !grant.id) throw new AccessContractError('grant.id is required and must be a string');
   if (grant.effect !== 'permit' && grant.effect !== 'prohibit') throw new AccessContractError(`grant.effect must be permit|prohibit`);
   if (typeof grant.assignee !== 'string' || !grant.assignee) throw new AccessContractError('grant.assignee is required and must be a string');
   if (!Array.isArray(grant.actions) || grant.actions.length === 0) throw new AccessContractError('grant.actions must be non-empty');
@@ -429,7 +434,8 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
   if (grant.validity) {
     const { from, until } = grant.validity;
     for (const bound of [from, until]) if (bound !== undefined && Number.isNaN(Date.parse(bound))) throw new AccessContractError('grant.validity bounds must be ISO instants');
-    if (from && until && from >= until) throw new AccessContractError('grant.validity.from must precede until');
+    // As instants, never as strings: offsets differ.
+    if (from !== undefined && until !== undefined && !(Date.parse(from) < Date.parse(until))) throw new AccessContractError('grant.validity.from must precede until');
   }
   if (grant.delegation !== undefined && (grant.delegation === null || typeof grant.delegation !== 'object' || typeof grant.delegation.delegable !== 'boolean')) {
     throw new AccessContractError('grant.delegation.delegable must be a boolean');
@@ -447,6 +453,12 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
       if (!grant.actions.includes(action)) throw new AccessContractError(`attenuation action '${action}' exceeds the grant's own actions`);
     }
   }
+  if (grant.derivedFrom !== undefined) {
+    const origin = grant.derivedFrom;
+    if (origin === null || typeof origin !== 'object' || typeof origin.grantId !== 'string' || !origin.grantId || !Number.isInteger(origin.depth) || origin.depth < 1) {
+      throw new AccessContractError('grant.derivedFrom requires grantId and an integer depth >= 1');
+    }
+  }
   if (!grant.provenance?.grantedBy || !grant.provenance?.grantedAt) throw new AccessContractError('grant.provenance.grantedBy/grantedAt are required');
   if (!Number.isInteger(grant.policyVersion) || grant.policyVersion < 0) throw new AccessContractError('grant.policyVersion must be a non-negative integer');
 }
@@ -454,6 +466,19 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
 export function serializeGrant(grant: AccessGrant): string {
   assertAccessGrant(grant);
   return JSON.stringify(grant);
+}
+
+/**
+ * The grant as it is stored: the plain-JSON copy of `value`, validated. Repositories check and store
+ * THIS, never the caller's object, so what is checked is what is written — a `toJSON`, a `Date` or
+ * any other value that serializes differently from how it reads cannot slip past a check. A value
+ * that is not serializable is not a grant.
+ */
+export function storedForm(value: unknown): AccessGrant {
+  let json: string | undefined;
+  try { json = JSON.stringify(value); } catch { json = undefined; }
+  if (typeof json !== 'string') throw new AccessContractError('grant is not serializable JSON');
+  return deserializeGrant(json);
 }
 
 export function deserializeGrant(json: string): AccessGrant {

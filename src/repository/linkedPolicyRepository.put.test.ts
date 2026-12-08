@@ -244,16 +244,12 @@ describe('LinkedPolicyRepository.put is atomic', () => {
     ds.watchedId = solo.id;
     const first: AccessGrant = rev({ ...solo, validity: { until: '2026-10-01T00:00:00.000Z' } });
     const second: AccessGrant = rev({ ...solo, actions: ['documents.read'], validity: { from: '2026-08-05T00:00:00.000Z' } });
-    const outcomes = await Promise.allSettled([written(repository, first), written(repository, second)]);
+    await Promise.all([written(repository, first), written(repository, second)]);
 
     for (const state of ds.states) expect(state).toHaveLength(1);
     const rows = await storedGrant(ds, solo.id);
     const winner = rows[0]?.payload === serializeGrant(first) ? first : second;
     expectConsistent(rows, winner);
-    // Both carry the same revisedAt. The one that lands second finds a revision with that stamp
-    // already stored, and a stamp is not reused for another change: it is refused, whole.
-    const refused = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
-    expect(refused.map(({ reason }) => (reason as GrantWriteError).code)).toEqual(['revision-unattributed']);
   });
 });
 

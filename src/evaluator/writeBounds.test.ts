@@ -5,9 +5,11 @@
  * - A derived grant is a permit: a delegate can pass access on, never block someone.
  * - The in-memory repository shares no object with its callers, and a slow put never overwrites what
  *   landed while it waited.
- * - A new grant's `grantedAt`, a revision's `revisedAt` and a revocation's `revokedAt` are near the
- *   repository's clock; a revision stamp is never reused.
- * - Dates stored before the instant rule can still be revised.
+ * - A new grant's `grantedAt`, a revision's `revisedAt` and a new revocation's `revokedAt` are near
+ *   the repository's clock; a revocation that is already stored can be sent again, or widened, later.
+ * - What is checked is what is stored: the grant's plain-JSON copy, in both repositories.
+ * - A prohibit whose condition cannot be checked denies.
+ * - The repository's clock must answer an ISO instant.
  *
  * Every refusal is checked with its control (the same write, well-formed, is accepted), and that it
  * left the store as it was. Both repositories answer the same.
@@ -23,7 +25,7 @@ import { AccessGrantEntity } from '../shapes/AccessGrantEntity.js';
 import { applyTemplate } from '../templates/grantTemplates.js';
 import { AccessEvaluator, type HoldingResolver } from './evaluator.js';
 import {
-  CLOCK_SKEW_MS, type GrantWriteError, InMemoryPolicyRepository, type PolicyRepository, type PolicyRepositoryOptions,
+  CLOCK_SKEW_MS, type GrantWriteError, InMemoryPolicyRepository, PolicyClockError, type PolicyRepository, type PolicyRepositoryOptions,
   type WritablePolicyRepository,
 } from './policyRepository.js';
 
@@ -80,6 +82,7 @@ async function outcome(write: () => unknown): Promise<string> {
     return 'ok';
   } catch (caught) {
     if (caught instanceof AccessContractError) return 'contract';
+    if (caught instanceof PolicyClockError) return 'clock';
     return (caught as GrantWriteError)?.code ?? String(caught);
   }
 }
@@ -328,8 +331,7 @@ for (const { name, make, holding: holdingGrants } of kinds) {
         expect(await ledger(repository)).toBe(before);
         expect(await repository.policyVersion()).toBe(version);
         expect(await allowed(repository, HELPER)).toBe(true);
-        // The same refusal for a grant that is not there, and when a revocation is put directly.
-        expect(await outcome(() => repository.revokeAsEvent('urn:grant:bounds:absent', { revokedBy: OWNER, revokedAt: revokedAt as string }))).toBe(expected);
+        // The same refusal when a revocation is put directly.
         const put = revised({ ...root(), revocation: { revokedBy: OWNER, revokedAt: revokedAt as string } }, OWNER, NOW);
         // (The contract itself turns away what is not a date at all.)
         const aDate = typeof revokedAt === 'string' && !Number.isNaN(Date.parse(revokedAt));
@@ -349,8 +351,65 @@ for (const { name, make, holding: holdingGrants } of kinds) {
     });
   });
 
-  describe(`${name}: a revision stamp is used once`, () => {
-    it('refuses another change that sends an earlier revision\'s stamp again', async () => {
+  describe(`${name}: a revocation that is already stored`, () => {
+    const wide = () => root({ delegation: delegable(2) });
+    const DAY = 24 * 60 * 60 * 1000;
+
+    it('the same revocation sent again, any time later, changes nothing', async () => {
+      now = NOW;
+      const repository = make();
+      await seeded(repository, wide(), child());
+      const first = (await repository.revokeAsEvent(root().id, { revokedBy: OWNER, revokedAt: NOW }))!;
+      const before = await ledger(repository);
+      const version = await repository.policyVersion();
+      now = plus(NOW, DAY);
+      expect(await repository.revokeAsEvent(root().id, first.revocation!)).toEqual(first);
+      // Whatever a later plain revocation says, the stored who and when stay.
+      expect(await repository.revokeAsEvent(root().id, { revokedBy: THIRD, revokedAt: 'garbage' })).toEqual(first);
+      expect(await ledger(repository)).toBe(before);
+      expect(await repository.policyVersion()).toBe(version);
+      expect(await allowed(repository, HELPER)).toBe(true);
+    });
+
+    it('a plain revocation is widened to includeDelegated later, keeping who revoked it and when', async () => {
+      now = NOW;
+      const repository = make();
+      await seeded(repository, wide(), child());
+      const first = (await repository.revokeAsEvent(root().id, { revokedBy: OWNER, revokedAt: NOW }))!;
+      expect(await allowed(repository, HELPER)).toBe(true);
+      now = plus(NOW, DAY);
+      // With the stored revocation and the flag…
+      const widened = await repository.revokeAsEvent(root().id, { ...first.revocation!, includeDelegated: true });
+      expect(widened?.revocation).toEqual({ revokedBy: OWNER, revokedAt: NOW, includeDelegated: true });
+      expect(await allowed(repository, HELPER)).toBe(false);
+      // …and it never narrows back.
+      const again = await repository.revokeAsEvent(root().id, { revokedBy: THIRD, revokedAt: now, includeDelegated: false });
+      expect(again?.revocation).toEqual({ revokedBy: OWNER, revokedAt: NOW, includeDelegated: true });
+      expect(await allowed(repository, HELPER)).toBe(false);
+    });
+
+    it('widening with a fresh who and when keeps the stored ones', async () => {
+      now = NOW;
+      const repository = make();
+      await seeded(repository, wide(), child());
+      await repository.revokeAsEvent(root().id, { revokedBy: OWNER, revokedAt: NOW });
+      now = plus(NOW, DAY);
+      const widened = await repository.revokeAsEvent(root().id, { revokedBy: THIRD, revokedAt: now, includeDelegated: true });
+      expect(widened?.revocation).toEqual({ revokedBy: OWNER, revokedAt: NOW, includeDelegated: true });
+    });
+
+    it('control: a first revocation is still bounded by the clock, and a grant that is not there answers undefined', async () => {
+      now = plus(NOW, DAY);
+      const repository = make();
+      await seeded(repository, wide(), child());
+      expect(await outcome(() => repository.revokeAsEvent(root().id, { revokedBy: OWNER, revokedAt: NOW, includeDelegated: true }))).toBe('backdated');
+      expect(await allowed(repository, HELPER)).toBe(true);
+      expect(await repository.revokeAsEvent('urn:grant:bounds:absent', { revokedBy: OWNER, revokedAt: 'garbage' })).toBeUndefined();
+    });
+  });
+
+  describe(`${name}: a revision is dated by the repository clock`, () => {
+    it('refuses a change that carries a stamp from long ago, the stored one included', async () => {
       now = T1;
       const repository = make();
       await seeded(repository, root());
@@ -358,70 +417,210 @@ for (const { name, make, holding: holdingGrants } of kinds) {
       now = NOW;
       const before = await ledger(repository);
       const wider = root({ actions: ['documents.read', 'documents.commit', 'data.delete'] });
-      expect(await outcome(() => repository.put(revised(wider, OWNER, T1)))).toBe('revision-unattributed');
+      expect(await outcome(() => repository.put(revised(wider, OWNER, T1)))).toBe('backdated');
+      expect(await outcome(() => repository.put(wider))).toBe('revision-unattributed');
       expect(await ledger(repository)).toBe(before);
       // Control: the same change, stamped now.
       expect(await outcome(() => repository.put(revised(wider, OWNER, NOW)))).toBe('ok');
     });
 
-    it('a first revision is strictly later than grantedAt', async () => {
+    it('a grant can be revised in the instant it was created, and again in the same instant', async () => {
+      now = T0;
+      const repository = make();
+      await repository.put(root());
+      expect(await outcome(() => repository.put(revised(root({ actions: ['documents.read'], delegation: undefined }), OWNER, T0)))).toBe('ok');
+      expect(await outcome(() => repository.put(revised(root({ validity: { until: '2027-01-01T00:00:00.000Z' } }), MANAGER, T0)))).toBe('ok');
+      expect((await repository.grantById(root().id))?.provenance).toMatchObject({ revisedBy: MANAGER, revisedAt: T0 });
+    });
+
+    it('revisedAt is never earlier than grantedAt or than the stored revision', async () => {
       now = T0;
       const repository = make();
       await repository.put(root());
       const narrowed = root({ actions: ['documents.read'], delegation: undefined });
-      expect(await outcome(() => repository.put(revised(narrowed, OWNER, T0)))).toBe('revision-unattributed');
-      now = plus(T0, 1);
-      expect(await outcome(() => repository.put(revised(narrowed, OWNER, now)))).toBe('ok');
+      expect(await outcome(() => repository.put(revised(narrowed, OWNER, plus(T0, -1))))).toBe('revision-unattributed');
+      now = plus(T0, 60_000);
+      await repository.put(revised(narrowed, OWNER, now));
+      const before = await ledger(repository);
+      expect(await outcome(() => repository.put(revised(root(), OWNER, plus(now, -1))))).toBe('revision-unattributed');
+      expect(await ledger(repository)).toBe(before);
+      expect(await outcome(() => repository.put(revised(root(), OWNER, now)))).toBe('ok');
     });
 
-    it('a stamp ahead of the clock (within the skew) holds later revisions back only until the clock passes it', async () => {
+    it('a stamp ahead of the clock (within the skew) holds earlier-dated revisions back only until the clock reaches it', async () => {
       now = NOW;
       const repository = make();
       await seeded(repository, root());
       const ahead = plus(NOW, CLOCK_SKEW_MS);
       await repository.put(revised(root({ actions: ['documents.read'], delegation: undefined }), HELPER, ahead));
       expect(await outcome(() => repository.put(revised(root(), OWNER, NOW)))).toBe('revision-unattributed');
-      now = plus(ahead, 1);
+      now = ahead;
       expect(await outcome(() => repository.put(revised(root(), OWNER, now)))).toBe('ok');
     });
   });
 
-  describe(`${name}: dates stored before the instant rule`, () => {
-    // A 0.2.x grant: no assigneeKind, and a grantedAt without a zone.
-    const { assigneeKind: _kind, ...withoutKind } = root({ delegation: undefined, validity: { until: '2027-01-01T00:00:00' }, provenance: { grantedBy: OWNER, grantedAt: '2026-08-01T00:00:00' } });
-    const old = withoutKind as AccessGrant;
+  describe(`${name}: what is checked is what is stored`, () => {
+    const fresh = (overrides: Record<string, unknown> = {}) =>
+      root({ id: 'urn:grant:bounds:new', provenance: { grantedBy: OWNER, grantedAt: NOW }, ...(overrides as Partial<AccessGrant>) });
 
-    it('can still be revised: an unchanged date is compared, not validated again', async () => {
+    it('a toJSON that widens a derived grant is refused, as the widening it is', async () => {
       now = NOW;
-      const repository = await holdingGrants([old]);
-      expect(await allowed(repository, MANAGER)).toBe(true);
-      const narrowed = revised({ ...old, actions: ['documents.read'], assigneeKind: 'person' }, OWNER, NOW);
-      expect(await outcome(() => repository.put(narrowed))).toBe('ok');
-      expect(await repository.grantById(old.id)).toEqual(narrowed);
-    });
-
-    it('a date this write sets or changes must be an instant, and grantedAt stays fixed', async () => {
-      now = NOW;
-      const repository = await holdingGrants([old]);
+      const repository = make();
+      await seeded(repository, root(), child());
       const before = await ledger(repository);
-      expect(await outcome(() => repository.put(revised({ ...old, validity: { until: '2026-12-01T00:00:00' } }, OWNER, NOW)))).toBe('invalid-instant');
-      expect(await outcome(() => repository.put(revised({ ...old, validity: { from: '2026-09-01T00:00:00', until: '2027-01-01T00:00:00' } }, OWNER, NOW)))).toBe('invalid-instant');
-      expect(await outcome(() => repository.put(revised({ ...old, provenance: { grantedBy: OWNER, grantedAt: '2026-08-01T00:00:00Z' } }, OWNER, NOW)))).toBe('immutable-changed');
+      // To a reader it narrows (it adds an until); what it serializes to adds an action and delegation.
+      const sly = revised(child({ validity: { until: '2027-01-01T00:00:00.000Z' } }), MANAGER, NOW) as AccessGrant & { toJSON?: unknown };
+      sly.toJSON = function toJSON(this: AccessGrant & { toJSON?: unknown }) {
+        const { toJSON: _toJSON, ...rest } = this;
+        return { ...rest, actions: ['documents.read', 'documents.commit'], delegation: delegable(5), validity: undefined };
+      };
+      expect(await outcome(() => repository.put(sly))).toBe('widening-refused');
       expect(await ledger(repository)).toBe(before);
+      expect((await decide(repository, HELPER, undefined, 'documents.commit')).allowed).toBe(false);
+      // Control: the narrowing itself.
+      expect(await outcome(() => repository.put(revised(child({ validity: { until: '2027-01-01T00:00:00.000Z' } }), MANAGER, NOW)))).toBe('ok');
     });
 
-    it('templates re-apply over one', async () => {
-      now = T0;
-      const fresh = make();
-      const input = { template: 'viewer' as const, assignee: HELPER, assigneeKind: 'person' as const, scope: { kind: 'project' as const, projectId: PROJECT }, grantedBy: OWNER, policyVersion: 1 };
-      await applyTemplate(fresh, { ...input, now: T0 });
-      const [written] = await fresh.allGrants();
-      const { assigneeKind: _written, ...legacy } = { ...written, provenance: { ...written.provenance, grantedAt: '2026-08-01T00:00:00' } };
+    it('a toJSON that swaps the holder stores the holder that was checked', async () => {
       now = NOW;
-      const repository = await holdingGrants([legacy as AccessGrant]);
-      const changes = await applyTemplate(repository, { ...input, template: 'reviewer', now: NOW });
-      expect(changes.map(({ kind }) => kind)).toEqual(['replace']);
-      expect((await repository.grantById(written.id))?.provenance).toMatchObject({ grantedAt: '2026-08-01T00:00:00', revisedBy: OWNER, revisedAt: NOW });
+      const repository = make();
+      const sly = fresh() as AccessGrant & { toJSON?: unknown };
+      sly.toJSON = function toJSON(this: AccessGrant & { toJSON?: unknown }) {
+        const { toJSON: _toJSON, ...rest } = this;
+        return { ...rest, assignee: THIRD, assigneeKind: undefined };
+      };
+      // What it serializes to has no assigneeKind: that is the grant that is judged.
+      expect(await outcome(() => repository.put(sly))).toBe('assignee-kind-missing');
+      expect(await ledger(repository)).toBe('[]');
+    });
+
+    const cases: Array<[string, () => unknown, string]> = [
+      ['a Date for grantedAt (stored as its ISO string)', () => fresh({ provenance: { grantedBy: OWNER, grantedAt: new Date(NOW) } }), 'ok'],
+      ['a Date for validity.until', () => fresh({ validity: { until: new Date('2027-01-01T00:00:00Z') } }), 'ok'],
+      ['a BigInt in a condition', () => fresh({ conditions: [{ kind: 'resolver', resolver: 'boundary', config: { n: BigInt(1) } }] }), 'contract'],
+      ['sparse actions', () => { const actions: string[] = []; actions[1] = 'documents.read'; return fresh({ actions, delegation: undefined }); }, 'contract'],
+      ['sparse conditions', () => { const conditions: unknown[] = []; conditions.length = 2; return fresh({ conditions }); }, 'contract'],
+      ['array-like conditions', () => fresh({ conditions: { length: 0 } }), 'contract'],
+      ['a boxed Boolean for delegable (stored as false)', () => fresh({ delegation: { delegable: new Boolean(false) } }), 'ok'],
+      ['a numeric id', () => fresh({ id: 7 }), 'contract'],
+      ['an empty id', () => fresh({ id: '' }), 'contract'],
+      ['derivedFrom {}', () => fresh({ effect: 'prohibit', delegation: undefined, derivedFrom: {} }), 'contract'],
+      ['derivedFrom null', () => fresh({ effect: 'prohibit', delegation: undefined, derivedFrom: null }), 'contract'],
+      ['a depth that is a string', () => child({ provenance: { grantedBy: MANAGER, grantedAt: NOW }, derivedFrom: { grantId: root().id, depth: '1' as never } }), 'contract'],
+      ['a window that is real though its strings sort the other way', () => fresh({ validity: { from: '2026-10-01T10:00:00+05:00', until: '2026-10-01T09:00:00Z' } }), 'ok'],
+      ['a window that is empty though its strings sort in order', () => fresh({ validity: { from: '2026-10-01T08:00:00Z', until: '2026-10-01T09:00:00+05:00' } }), 'contract'],
+      ['control: a plain well-formed grant', () => fresh(), 'ok'],
+    ];
+    for (const [label, build, expected] of cases) {
+      it(`${label}: ${expected}`, async () => {
+        now = NOW;
+        const repository = make();
+        await seeded(repository, root());
+        const before = await ledger(repository);
+        expect(await outcome(() => repository.put(build() as AccessGrant))).toBe(expected);
+        const stored = (await repository.allGrants()).find(({ id }) => id !== root().id);
+        if (expected !== 'ok') expect(await ledger(repository)).toBe(before);
+        // What is stored is plain JSON, and reads back as the grant it is.
+        else expect(JSON.parse(JSON.stringify(stored))).toEqual(stored);
+      });
+    }
+
+    it('a Date is stored as the instant it is', async () => {
+      now = NOW;
+      const repository = make();
+      await repository.put(fresh({ provenance: { grantedBy: OWNER, grantedAt: new Date(NOW) }, validity: { until: new Date('2027-01-01T00:00:00Z') } }));
+      const stored = await repository.grantById('urn:grant:bounds:new');
+      expect(stored?.provenance.grantedAt).toBe(NOW);
+      expect(stored?.validity?.until).toBe('2027-01-01T00:00:00.000Z');
+    });
+  });
+
+  describe(`${name}: a prohibit that cannot be checked denies`, () => {
+    const permit = root({ id: 'urn:grant:bounds:permit', assignee: HELPER, delegation: undefined });
+    const deny = (conditions: AccessGrant['conditions']) =>
+      root({ id: 'urn:grant:bounds:deny', effect: 'prohibit', assignee: HELPER, delegation: undefined, conditions });
+    const boundary = { kind: 'resolver' as const, resolver: 'boundary' as const, config: {} };
+    const evaluate = (repository: PolicyRepository, resolvers: Record<string, () => Promise<boolean>>) =>
+      new AccessEvaluator(repository, resolvers, clock).evaluate(request(HELPER));
+
+    it('control: an unconditional prohibit wins, and a prohibit whose condition is known decides by it', async () => {
+      now = NOW;
+      const plain = make();
+      await seeded(plain, permit, deny([]));
+      expect((await evaluate(plain, {})).allowed).toBe(false);
+
+      const conditional = make();
+      await seeded(conditional, permit, deny([boundary]));
+      const applies = await evaluate(conditional, { boundary: async () => true });
+      expect(applies.allowed).toBe(false);
+      expect(applies.matchedGrantIds).toContain('urn:grant:bounds:deny');
+      const doesNotApply = await evaluate(conditional, { boundary: async () => false });
+      expect(doesNotApply.allowed).toBe(true);
+      expect(doesNotApply.unresolvedConditions).toEqual([]);
+    });
+
+    it('denies when its resolver is not registered or throws, and the decision says what could not be checked', async () => {
+      now = NOW;
+      const repository = make();
+      await seeded(repository, permit, deny([boundary]));
+      for (const resolvers of [{}, { boundary: async () => { throw new Error('unreachable'); } }]) {
+        const decision = await evaluate(repository, resolvers);
+        expect(decision.allowed).toBe(false);
+        expect(decision.unresolvedConditions).toEqual([{ grantId: 'urn:grant:bounds:deny', resolver: 'boundary' }]);
+        expect(decision.matchedGrantIds).toEqual(['urn:grant:bounds:permit']);
+      }
+    });
+
+    it('a condition that is known to fail still takes the prohibit out, wherever the unresolved one stands', async () => {
+      now = NOW;
+      const elsewhere = { kind: 'scope' as const, selector: { kind: 'project' as const, projectId: `${PROJECT}-other` } };
+      for (const conditions of [[boundary, elsewhere], [elsewhere, boundary]]) {
+        const repository = make();
+        await seeded(repository, permit, deny(conditions));
+        expect((await evaluate(repository, {})).allowed).toBe(true);
+      }
+    });
+
+    it('an unresolved permit still grants nothing', async () => {
+      now = NOW;
+      const repository = make();
+      await seeded(repository, root({ id: 'urn:grant:bounds:permit', assignee: HELPER, delegation: undefined, conditions: [boundary] }));
+      const decision = await evaluate(repository, {});
+      expect(decision.allowed).toBe(false);
+      expect(decision.unresolvedConditions).toEqual([{ grantId: 'urn:grant:bounds:permit', resolver: 'boundary' }]);
+    });
+  });
+
+  describe(`${name}: the repository clock must answer an ISO instant`, () => {
+    const broken: Array<[string, () => unknown]> = [
+      ['undefined', () => undefined],
+      ['an epoch number', () => Date.parse(NOW)],
+      ['a Date object', () => new Date(NOW)],
+      ['"garbage"', () => 'garbage'],
+      ['a string without a zone', () => '2026-10-01T00:00:00'],
+      ['Date.toString()', () => new Date(NOW).toString()],
+    ];
+    for (const [label, broke] of broken) {
+      it(`${label} is a configuration error, not a refusal of the grant`, async () => {
+        let working = true;
+        const repository = make({ clock: (() => (working ? NOW : broke())) as () => string });
+        await repository.put(root({ provenance: { grantedBy: OWNER, grantedAt: NOW } }));
+        const before = await ledger(repository);
+        working = false;
+        expect(await outcome(() => repository.put(child({ provenance: { grantedBy: MANAGER, grantedAt: NOW } })))).toBe('clock');
+        expect(await outcome(() => repository.put(revised(root({ provenance: { grantedBy: OWNER, grantedAt: NOW }, delegation: undefined }), OWNER, NOW)))).toBe('clock');
+        expect(await outcome(() => repository.revokeAsEvent(root().id, { revokedBy: OWNER, revokedAt: NOW }))).toBe('clock');
+        expect(await outcome(() => repository.now!())).toBe('clock');
+        working = true;
+        expect(await ledger(repository)).toBe(before);
+        // Control: with the clock answering an instant again, the same write lands.
+        expect(await outcome(() => repository.put(child({ provenance: { grantedBy: MANAGER, grantedAt: NOW } })))).toBe('ok');
+      });
+    }
+
+    it('an instant with an offset is fine', async () => {
+      const repository = make({ clock: () => '2026-10-01T02:00:00+02:00' });
+      expect(await outcome(() => repository.put(root({ provenance: { grantedBy: OWNER, grantedAt: NOW } })))).toBe('ok');
     });
   });
 }
@@ -563,8 +762,12 @@ describe('in memory: a put that waits never overwrites what landed meanwhile', (
   });
 });
 
-describe('the evaluator fails closed on a depth cap that is not a whole number', () => {
-  /** A store whose grants never went through the contract (another tool wrote them). */
+describe('defensive unit test: the evaluator fails closed on a depth cap that is not a whole number', () => {
+  /**
+   * A hand-made store. No shipped repository can hold such a grant (both refuse it on write and on
+   * read), so this covers only the evaluator's own guard, for a third-party `PolicyRepository` that
+   * does not validate.
+   */
   const rawStore = (grants: AccessGrant[]): PolicyRepository => ({
     grantsForActor: async (actor) => grants.filter(({ assignee }) => assignee === actor),
     grantById: async (grantId) => grants.find(({ id }) => id === grantId),
@@ -630,5 +833,19 @@ describe('holding records are taken strictly', () => {
       expect(decision.allowed).toBe(false);
       expect(decision.delegations?.[0]?.reason).toBe('not-holder');
     }
+  });
+});
+
+describe('the system clock: a grant is revised right after it is created', () => {
+  it('never refuses the revision for its timing', async () => {
+    const refused: string[] = [];
+    for (let attempt = 0; attempt < 200; attempt += 1) {
+      const repository = new InMemoryPolicyRepository();
+      const grantedAt = new Date().toISOString();
+      await repository.put(root({ provenance: { grantedBy: OWNER, grantedAt } }));
+      const result = await outcome(() => repository.put(revised(root({ provenance: { grantedBy: OWNER, grantedAt }, actions: ['documents.read'], delegation: undefined }), OWNER, new Date().toISOString())));
+      if (result !== 'ok') refused.push(result);
+    }
+    expect(refused).toEqual([]);
   });
 });

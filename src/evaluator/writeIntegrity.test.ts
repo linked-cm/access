@@ -102,7 +102,6 @@ for (const [name, make] of repositories) {
       const repository = make();
       await seeded(repository, parent());
       await seeded(repository, child());
-      now = '2026-08-01T01:00:00.000Z';
       const narrowed = child({ validity: { until: '2026-09-01T00:00:00.000Z' }, provenance: { grantedBy: ALICE, grantedAt: '2026-08-01T00:00:00.000Z', assigneeLabel: 'Bob', revisedBy: ALICE, revisedAt: now } });
       await repository.put(narrowed);
       expect(await repository.grantById(child().id)).toEqual(narrowed);

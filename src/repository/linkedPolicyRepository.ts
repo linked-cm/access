@@ -30,10 +30,10 @@
 import { DeleteBuilder } from '@_linked/core/queries/DeleteBuilder';
 import { inTransaction } from '@_linked/core/queries/transactionQuery';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
-import { type AccessGrant, type AccessRevocation, serializeGrant } from '../contracts/access.js';
+import { type AccessGrant, type AccessRevocation, serializeGrant, storedForm } from '../contracts/access.js';
 import { DelegationChecker } from '../evaluator/evaluator.js';
 import {
-  DelegatedGrantsError, grantWriteRefusal, GrantWriteError, PolicyReadError, revokedIsHistory,
+  assertRevocation, clockInstant, DelegatedGrantsError, grantWriteRefusal, GrantWriteError, PolicyReadError, revokedIsHistory,
   type PolicyRepositoryOptions, revocationAfter, revocationRefusal, type WritablePolicyRepository,
 } from '../evaluator/policyRepository.js';
 import { AccessGrantEntity, PolicyRegistryEntity } from '../shapes/AccessGrantEntity.js';
@@ -65,12 +65,14 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
    * name as their parent, or a new derived grant its parent cannot hand on now. On a SPARQL store,
    * "other grants name this id" is read through the `derivedFromGrant` edges before the write.
    */
-  async put(grant: AccessGrant): Promise<void> {
+  async put(input: AccessGrant): Promise<void> {
+    // The plain-JSON copy is what is checked and what is stored — never the caller's object.
+    const grant = storedForm(input);
     // Every optional property is named, so a value the new grant no longer has is cleared
-    // (an update replaces only the properties it names). Validates via serializeGrant.
+    // (an update replaces only the properties it names).
     const values = { ...CLEARED_OPTIONAL_VALUES, ...grantToValues(grant) };
     await this.writeGrant(grant.id, async (existing, tx) => {
-      const checker = new DelegationChecker(this, this.clock(), [], this.options.holdings);
+      const checker = new DelegationChecker(this, clockInstant(this.clock), [], this.options.holdings);
       if (grant.derivedFrom) await checker.load(grant);
       const referenced = !existing && (await this.childrenOf(grant.id, tx)).length > 0;
       const refusal = grantWriteRefusal(grant, existing, checker.lookup, checker.at, checker.holdingLookup, referenced);
@@ -80,15 +82,16 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
   }
 
   now(): string {
-    return this.clock();
+    return clockInstant(this.clock);
   }
 
   /** Throws `GrantWriteError` (and records nothing) when `revocationRefusal` says no. */
   async revokeAsEvent(grantId: string, revocation: AccessRevocation): Promise<AccessGrant | undefined> {
-    const refusal = revocationRefusal(grantId, revocation, this.clock());
-    if (refusal) throw refusal;
+    assertRevocation(revocation);
     return this.writeGrant(grantId, async (existing) => {
       if (!existing) return { result: undefined };
+      const refusal = revocationRefusal(existing, revocation, clockInstant(this.clock));
+      if (refusal) throw refusal;
       const next = revocationAfter(existing, revocation);
       if (!next) return { result: existing };
       const revoked: AccessGrant = { ...existing, revocation: next };
