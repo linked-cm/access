@@ -80,9 +80,9 @@ describe('AccessEvaluator', () => {
   });
 
   it('a revoked grant no longer applies and the policy version moved', async () => {
-    const repository = new InMemoryPolicyRepository();
     const entry = grant({ id: 'urn:grant:gone' });
-    repository.put(entry);
+    const repository = new InMemoryPolicyRepository({ clock: () => entry.provenance.grantedAt });
+    await repository.put(entry);
     repository.revoke(entry.id);
     const decision = await new AccessEvaluator(repository, {}, () => NOW).evaluate(request());
     expect(decision.allowed).toBe(false);

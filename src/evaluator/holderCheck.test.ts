@@ -232,10 +232,12 @@ describe('the views use the repository\'s clock', () => {
 
 describe('put() and assigneeKind', () => {
   const thrown = (write: () => unknown) => Promise.resolve().then(write).then(() => undefined, (caught: unknown) => caught);
+  /** The child, granted now by the repository's clock (a new grant cannot be backdated). */
+  const newChild: AccessGrant = { ...child, provenance: { grantedBy: DELEGATOR, grantedAt: NOW } };
 
   it('refuses a new grant without assigneeKind; an existing one may be re-put without it', async () => {
     const repository = new InMemoryPolicyRepository({ clock: () => NOW });
-    const { assigneeKind: _kind, ...withoutKind } = parentFor('person');
+    const { assigneeKind: _kind, ...withoutKind } = parentFor('person', { provenance: { grantedBy: 'https://webid.example/owner', grantedAt: NOW } });
     expect(((await thrown(() => repository.put(withoutKind as AccessGrant))) as GrantWriteError)?.code).toBe('assignee-kind-missing');
 
     const legacy = InMemoryPolicyRepository.fromSnapshot({ policyVersion: 1, grants: [serializeGrant(withoutKind as AccessGrant)] }, { clock: () => NOW });
@@ -249,30 +251,32 @@ describe('put() and assigneeKind', () => {
       { policyVersion: 1, grants: [serializeGrant(parentFor('role'))] },
       { clock: () => NOW, holdings: resolverOf([ended]) },
     );
-    // grantedAt says "while held"; the repository's clock says the holding ended on the 15th.
-    expect(((await thrown(() => repository.put(child))) as GrantWriteError)?.code).toBe('delegation-invalid');
+    // By the repository's clock the holding ended on the 15th.
+    expect(((await thrown(() => repository.put(newChild))) as GrantWriteError)?.code).toBe('delegation-invalid');
+    // And a grantedAt that says "while held" is refused: a new grant cannot be backdated.
+    expect(((await thrown(() => repository.put(child))) as GrantWriteError)?.code).toBe('backdated');
 
     const inForce = InMemoryPolicyRepository.fromSnapshot(
       { policyVersion: 1, grants: [serializeGrant(parentFor('role'))] },
       { clock: () => NOW, holdings: resolverOf([holdingFor('role', { from: '2026-08-01T00:00:00.000Z' })]) },
     );
-    await inForce.put(child);
-    expect(await inForce.grantById(child.id)).toEqual(child);
+    await inForce.put(newChild);
+    expect(await inForce.grantById(child.id)).toEqual(newChild);
   });
 
   it('refuses a new derived grant from a membership-held parent when no holding resolver is configured', async () => {
     const repository = InMemoryPolicyRepository.fromSnapshot({ policyVersion: 1, grants: [serializeGrant(parentFor('membership'))] }, { clock: () => NOW });
-    expect(((await thrown(() => repository.put(child))) as GrantWriteError)?.code).toBe('delegation-invalid');
+    expect(((await thrown(() => repository.put(newChild))) as GrantWriteError)?.code).toBe('delegation-invalid');
   });
 
   it('LinkedPolicyRepository applies the same holder check when writing', async () => {
     const ds = new InMemoryDataset();
-    const writer = new LinkedPolicyRepository(ds, { clock: () => NOW });
+    const writer = new LinkedPolicyRepository(ds, { clock: () => parentFor('role').provenance.grantedAt });
     await writer.put(parentFor('role'));
     const without = new LinkedPolicyRepository(ds, { clock: () => NOW, holdings: resolverOf([]) });
-    expect(((await without.put(child).then(() => undefined, (caught: unknown) => caught)) as GrantWriteError)?.code).toBe('delegation-invalid');
+    expect(((await without.put(newChild).then(() => undefined, (caught: unknown) => caught)) as GrantWriteError)?.code).toBe('delegation-invalid');
     const withHolding = new LinkedPolicyRepository(ds, { clock: () => NOW, holdings: resolverOf([holdingFor('role', { from: '2026-08-01T00:00:00.000Z' })]) });
-    await withHolding.put(child);
-    expect(await withHolding.grantById(child.id)).toEqual(child);
+    await withHolding.put(newChild);
+    expect(await withHolding.grantById(child.id)).toEqual(newChild);
   });
 });

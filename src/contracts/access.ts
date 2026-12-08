@@ -116,9 +116,9 @@ export interface AccessValidity {
  * and by whoever held this grant then (see `AssigneeKind`).
  */
 export interface AccessDelegation {
-  /** May the holder re-grant? Attenuation bounds are REQUIRED when true. */
+  /** May the holder re-grant? A boolean. Attenuation bounds are REQUIRED when true. */
   delegable: boolean;
-  /** The most a re-grant may carry — never more than the parent grant. */
+  /** The most a re-grant may carry — never more than the parent grant. `maxDepth` is an integer >= 1. */
   attenuation?: { actions: ActionName[]; maxDepth: number };
 }
 
@@ -166,7 +166,10 @@ export interface Holding {
   interval: { from: string; until?: string };
   issuedBy: string;
   issuedAt: string;
-  /** The holder assigned it to themselves. Counted, and reported on the decision. */
+  /**
+   * The holder assigned it to themselves. Counted, and reported on the decision. Must be a boolean:
+   * a record with anything else is malformed and does not count.
+   */
   selfAssigned: boolean;
   /** Ended early; the record stays. */
   revocation?: { revokedBy: string; revokedAt: string };
@@ -177,6 +180,11 @@ export interface Holding {
 /** Provenance mirrors the document activity model: who, when, on what basis. */
 export interface AccessProvenance {
   grantedBy: string;
+  /**
+   * When the grant was created (an ISO instant with `Z` or an offset). The caller's value is stored as
+   * given, never rewritten, but `put()` refuses a NEW grant whose `grantedAt` is not within
+   * `CLOCK_SKEW_MS` of the repository's clock: a grant cannot be backdated or future-dated.
+   */
   grantedAt: string;
   /** e.g. a membership IRI (reified org:Membership is the membership model). */
   basis?: string;
@@ -190,7 +198,8 @@ export interface AccessProvenance {
   /**
    * Who last changed the grant, and when (an ISO instant with `Z` or an offset). Set by the host from
    * the authenticated actor on every write that changes an existing grant; `grantedBy`/`grantedAt`
-   * keep saying who created it.
+   * keep saying who created it. Each revision's `revisedAt` is strictly later than the one before
+   * (or than `grantedAt`), and within `CLOCK_SKEW_MS` of the repository's clock.
    */
   revisedBy?: string;
   revisedAt?: string;
@@ -198,6 +207,10 @@ export interface AccessProvenance {
 
 export interface AccessRevocation {
   revokedBy: string;
+  /**
+   * An ISO instant with `Z` or an offset, within `CLOCK_SKEW_MS` of the repository's clock when it is
+   * recorded: a backdated revocation would void grants derived before it was really made.
+   */
   revokedAt: string;
   /** Also void every grant derived from this one, transitively. Default: they stand on their own. */
   includeDelegated?: boolean;
@@ -228,7 +241,11 @@ export interface AccessGrant {
    * when its parent ends later, it keeps working (see `revocation`). After it is
    * created it may only NARROW (fewer actions, a narrower target, a shorter
    * window, more conditions, less delegation), whether or not its ancestors
-   * have ended. A derived grant that was already delegable when its parent
+   * have ended. A derived grant is always a `permit`: a delegate can pass
+   * access on, never block someone. `put()` refuses a derived `prohibit`, and
+   * one found in stored data denies nothing and permits nothing (the decision
+   * lists it under `delegations` with the reason `derived-prohibit`).
+   * A derived grant that was already delegable when its parent
    * ended keeps its own delegation right, within its own record, and can
    * still grant onward.
    */
@@ -298,7 +315,12 @@ export type DelegationFailure =
   /** The parent is held through memberships or posts, and no holding resolver is registered. */
   | 'no-holding-resolver'
   /** The holding resolver failed. */
-  | 'holding-resolver-failed';
+  | 'holding-resolver-failed'
+  /**
+   * The derived grant is a `prohibit`. Derived grants are permit-only, so it is ignored: it denies
+   * nothing (and permits nothing). Only a root grant can prohibit.
+   */
+  | 'derived-prohibit';
 
 export interface DelegationOutcome {
   grantId: string;
@@ -325,9 +347,23 @@ export function decisionCacheKey(request: AccessRequest, policyVersion: number):
   return [request.context.actorWebId, request.action, canonicalSelector(request.target), policyVersion].join('|');
 }
 
+/**
+ * The earliest `validity.until` after `now` (as written on the grant), or undefined when no grant
+ * bounds the entry. Instants compare as times, never as strings (offsets differ). Fail closed: when
+ * `now` or any `until` is not a date, the answer is `now` — the entry expires at once.
+ */
 export function cacheExpiry(grants: AccessGrant[], now: string): string | undefined {
-  const bounds = grants.map((grant) => grant.validity?.until).filter((until): until is string => Boolean(until) && (until as string) > now);
-  return bounds.sort()[0];
+  const at = Date.parse(now);
+  if (Number.isNaN(at)) return now;
+  let earliest: { until: string; time: number } | undefined;
+  for (const grant of grants) {
+    const until = grant.validity?.until;
+    if (until === undefined) continue;
+    const time = typeof until === 'string' ? Date.parse(until) : Number.NaN;
+    if (Number.isNaN(time)) return now;
+    if (time > at && (!earliest || time < earliest.time)) earliest = { until, time };
+  }
+  return earliest?.until;
 }
 
 // ── Serialization & validation ───────────────────────────────────────────────
@@ -366,11 +402,14 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
   if (!grant || typeof grant !== 'object') throw new AccessContractError('grant is not an object');
   if (!grant.id) throw new AccessContractError('grant.id is required');
   if (grant.effect !== 'permit' && grant.effect !== 'prohibit') throw new AccessContractError(`grant.effect must be permit|prohibit`);
-  if (!grant.assignee) throw new AccessContractError('grant.assignee is required');
+  if (typeof grant.assignee !== 'string' || !grant.assignee) throw new AccessContractError('grant.assignee is required and must be a string');
   if (!Array.isArray(grant.actions) || grant.actions.length === 0) throw new AccessContractError('grant.actions must be non-empty');
   for (const action of grant.actions) assertActionName(action);
   assertSelector(grant.target, 'grant.target');
-  for (const [index, condition] of (grant.conditions ?? []).entries()) {
+  // Required, as the type says: a grant without conditions says so with an empty list.
+  if (!Array.isArray(grant.conditions)) throw new AccessContractError('grant.conditions must be an array (empty when there are none)');
+  for (const [index, condition] of grant.conditions.entries()) {
+    if (!condition || typeof condition !== 'object') throw new AccessContractError(`grant.conditions[${index}]: unknown condition kind`);
     if (condition.kind === 'scope') assertSelector(condition.selector, `grant.conditions[${index}].selector`);
     else if (condition.kind === 'role') { if (!['owner', 'admin', 'member', 'viewer'].includes(condition.role)) throw new AccessContractError(`grant.conditions[${index}]: unknown role`); }
     else if (condition.kind === 'resolver') { if (!['boundary', 'vc', 'chain'].includes(condition.resolver)) throw new AccessContractError(`grant.conditions[${index}]: unknown resolver`); }
@@ -392,11 +431,16 @@ export function assertAccessGrant(value: unknown): asserts value is AccessGrant 
     for (const bound of [from, until]) if (bound !== undefined && Number.isNaN(Date.parse(bound))) throw new AccessContractError('grant.validity bounds must be ISO instants');
     if (from && until && from >= until) throw new AccessContractError('grant.validity.from must precede until');
   }
+  if (grant.delegation !== undefined && (grant.delegation === null || typeof grant.delegation !== 'object' || typeof grant.delegation.delegable !== 'boolean')) {
+    throw new AccessContractError('grant.delegation.delegable must be a boolean');
+  }
   if (grant.delegation?.delegable) {
     const attenuation = grant.delegation.attenuation;
-    // Delegation without bounds is unbounded re-granting — never valid.
-    if (!attenuation || attenuation.actions.length === 0 || attenuation.maxDepth < 1) {
-      throw new AccessContractError('delegable grants require attenuation bounds (actions + maxDepth >= 1)');
+    // Delegation without bounds is unbounded re-granting — never valid. A depth that is not a whole
+    // number (a string, NaN, Infinity) would lift the cap for everything below.
+    if (!attenuation || typeof attenuation !== 'object' || !Array.isArray(attenuation.actions) || attenuation.actions.length === 0
+      || !Number.isInteger(attenuation.maxDepth) || attenuation.maxDepth < 1) {
+      throw new AccessContractError('delegable grants require attenuation bounds (actions + an integer maxDepth >= 1)');
     }
     for (const action of attenuation.actions) {
       assertActionName(action);

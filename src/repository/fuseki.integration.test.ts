@@ -79,18 +79,34 @@ async function access(repository: LinkedPolicyRepository) {
 
 describeLive('LinkedPolicyRepository on Fuseki', () => {
   const ds = new FusekiDataset();
-  const repository = new LinkedPolicyRepository(ds, { clock: () => NOW });
+  // A write dates itself by the repository's clock, so the fixtures move it to when each record
+  // says it was written.
+  let today = NOW;
+  const repository = new LinkedPolicyRepository(ds, { clock: () => today });
+  const seed = async (entries: AccessGrant[]) => {
+    for (const entry of entries) {
+      today = entry.provenance.grantedAt;
+      await repository.put(entry);
+    }
+    today = NOW;
+  };
+  const revokeWhenItSays = async (grantId: string, revocation: typeof REVOCATION & { includeDelegated?: boolean }) => {
+    today = revocation.revokedAt;
+    try { return await repository.revokeAsEvent(grantId, revocation); } finally { today = NOW; }
+  };
+  /** A put that lost: to the other writers (`conflict`), or to a revision that already carries its stamp. */
+  const lost = (error: unknown) => error instanceof GrantWriteError && (error.code === 'conflict' || error.code === 'revision-unattributed');
 
   beforeEach(async () => {
     await ds.executeSparqlUpdate('DROP ALL');
   });
 
   it('ten concurrent puts leave one payload, one registry version and the derived grant\'s edge', async () => {
-    for (const entry of chain()) await repository.put(entry);
+    await seed(chain());
     await Promise.all(Array.from({ length: 10 }, (_, n) =>
       repository.put(grant('a', undefined, 0, { policyVersion: n + 2, provenance: { grantedBy: holder('owner'), grantedAt: '2026-08-01T00:00:00.000Z', revisedBy: holder('owner'), revisedAt: NOW } })).catch((error: unknown) => {
-        // Losing every retry to the other writers is allowed; writing a broken grant is not.
-        if (!(error instanceof GrantWriteError && error.code === 'conflict')) throw error;
+        // Losing to the other writers is allowed; writing a broken grant is not.
+        if (!lost(error)) throw error;
       })));
 
     expect(await ds.count(`SELECT (COUNT(?p) AS ?n) WHERE { <${id('a')}> <${CNACL}payload> ?p }`)).toBe(1);
@@ -99,10 +115,11 @@ describeLive('LinkedPolicyRepository on Fuseki', () => {
   });
 
   it('a revocation racing puts is never undone', async () => {
-    await repository.put(grant('a'));
-    const cascade = { ...REVOCATION, includeDelegated: true };
+    await seed([grant('a')]);
     const puts = Array.from({ length: 5 }, (_, n) =>
       repository.put(grant('a', undefined, 0, { policyVersion: n + 2, provenance: { grantedBy: holder('owner'), grantedAt: '2026-08-01T00:00:00.000Z', revisedBy: holder('owner'), revisedAt: NOW } })).catch((error: unknown) => error));
+    // The revocation is made now, while the puts run.
+    const cascade = { revokedBy: holder('owner'), revokedAt: NOW, includeDelegated: true };
     await Promise.all([...puts, repository.revokeAsEvent(id('a'), cascade)]);
 
     expect((await repository.grantById(id('a')))?.revocation).toEqual(cascade);
@@ -110,16 +127,16 @@ describeLive('LinkedPolicyRepository on Fuseki', () => {
   });
 
   it('a plain revocation of B keeps C and D; includeDelegated voids them; A is unaffected', async () => {
-    for (const entry of chain()) await repository.put(entry);
-    await repository.revokeAsEvent(id('b'), REVOCATION);
+    await seed(chain());
+    await revokeWhenItSays(id('b'), REVOCATION);
     expect(await access(repository)).toEqual({ a: true, b: false, c: true, d: true });
 
-    await repository.revokeAsEvent(id('b'), { ...REVOCATION, includeDelegated: true });
+    await revokeWhenItSays(id('b'), { ...REVOCATION, includeDelegated: true });
     expect(await access(repository)).toEqual({ a: true, b: false, c: false, d: false });
   });
 
   it('a hard delete of B is refused while C and D are live', async () => {
-    for (const entry of chain()) await repository.put(entry);
+    await seed(chain());
     const error = await repository.revoke(id('b')).then(() => undefined, (caught: unknown) => caught);
     expect((error as DelegatedGrantsError).grantIds).toEqual([id('c'), id('d')]);
     expect(await repository.grantById(id('b'))).toBeDefined();

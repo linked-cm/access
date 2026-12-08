@@ -17,9 +17,8 @@ import { describe, expect, it } from '@jest/globals';
 import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
 import { SparqlDataset } from '@_linked/core/sparql/SparqlDataset';
 import type { IDataset } from '@_linked/core/interfaces/IDataset';
-import { type AccessGrant, serializeGrant } from '../contracts/access.js';
+import { type AccessGrant, type AccessRevocation, serializeGrant } from '../contracts/access.js';
 import { AccessGrantEntity } from '../shapes/AccessGrantEntity.js';
-import { revokeGrantAsEvent } from '../templates/grantTemplates.js';
 import { DelegatedGrantsError, GrantWriteError } from '../evaluator/policyRepository.js';
 import { LinkedPolicyRepository } from './linkedPolicyRepository.js';
 
@@ -61,6 +60,23 @@ const rev = (grant: AccessGrant): AccessGrant =>
   ({ ...grant, provenance: { ...grant.provenance, revisedBy: 'https://webid.example/owner', revisedAt: '2026-09-02T00:00:00.000Z' } });
 
 const REVOCATION = { revokedBy: 'https://webid.example/owner', revokedAt: '2026-09-01T00:00:00.000Z' };
+
+/**
+ * The repositories' clock. A write dates itself by it, so the fixtures below move it to when each
+ * record says it was written.
+ */
+let now = parent.provenance.grantedAt;
+const clock = () => now;
+/** Put a grant when it says it was granted (or revised). */
+function written(repository: LinkedPolicyRepository, grant: AccessGrant): Promise<void> {
+  now = grant.provenance.revisedAt ?? grant.provenance.grantedAt;
+  return repository.put(grant);
+}
+/** Record a revocation when it says it was made. */
+function revokedAt(repository: LinkedPolicyRepository, grantId: string, revocation: AccessRevocation): Promise<AccessGrant | undefined> {
+  now = revocation.revokedAt;
+  return repository.revokeAsEvent(grantId, revocation);
+}
 
 type Row = Record<string, any> & { id: string };
 
@@ -145,12 +161,12 @@ class WatchedDataset extends InMemoryDataset {
 describe('LinkedPolicyRepository.put keeps links', () => {
   it('re-putting a parent keeps the derivedFromGrant edge of the grants derived from it', async () => {
     const ds = new InMemoryDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(parent);
-    await repository.put(child);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, parent);
+    await written(repository, child);
     expect(await derivedFrom(ds, parent.id)).toEqual([child.id]);
 
-    await repository.put(rev({ ...parent, validity: { until: '2027-01-01T00:00:00.000Z' } }));
+    await written(repository, rev({ ...parent, validity: { until: '2027-01-01T00:00:00.000Z' } }));
 
     expect(await derivedFrom(ds, parent.id)).toEqual([child.id]);
     expectConsistent(await storedGrant(ds, child.id), child);
@@ -158,23 +174,23 @@ describe('LinkedPolicyRepository.put keeps links', () => {
 
   it('revoking the parent as an event (a put) keeps the edge', async () => {
     const ds = new InMemoryDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(parent);
-    await repository.put(child);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, parent);
+    await written(repository, child);
 
-    await revokeGrantAsEvent(repository, parent.id, { revokedBy: 'https://webid.example/owner', revokedAt: '2026-09-01T00:00:00.000Z' });
+    await revokedAt(repository, parent.id, REVOCATION);
 
     expect(await derivedFrom(ds, parent.id)).toEqual([child.id]);
   });
 
   it('a put() round trip keeps the grant\'s own derivedFromGrant and every field', async () => {
     const ds = new InMemoryDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(parent);
-    await repository.put(child);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, parent);
+    await written(repository, child);
     const updated: AccessGrant = rev({ ...child, validity: { from: '2026-08-03T00:00:00.000Z', until: '2026-11-30T00:00:00.000Z' } });
 
-    await repository.put(updated);
+    await written(repository, updated);
 
     expectConsistent(await storedGrant(ds, child.id), updated);
     expect(await repository.grantById(child.id)).toEqual(updated);
@@ -182,12 +198,12 @@ describe('LinkedPolicyRepository.put keeps links', () => {
 
   it('a field the new grant no longer has is cleared, and lists are replaced, not merged', async () => {
     const ds = new InMemoryDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(solo);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, solo);
     const { validity: _validity, ...rest } = solo;
     const narrowed: AccessGrant = rev({ ...rest, actions: ['documents.commit'] });
 
-    await repository.put(narrowed);
+    await written(repository, narrowed);
 
     expectConsistent(await storedGrant(ds, solo.id), narrowed);
   });
@@ -196,11 +212,11 @@ describe('LinkedPolicyRepository.put keeps links', () => {
 describe('LinkedPolicyRepository.put is atomic', () => {
   it('a store failure during put leaves the previous grant, whole', async () => {
     const ds = new WatchedDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(solo);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, solo);
 
     ds.failGrantWrites = true;
-    await expect(repository.put(rev({ ...solo, actions: ['documents.read'], validity: undefined }))).rejects.toThrow('store unreachable');
+    await expect(written(repository, rev({ ...solo, actions: ['documents.read'], validity: undefined }))).rejects.toThrow('store unreachable');
     ds.failGrantWrites = false;
 
     expectConsistent(await storedGrant(ds, solo.id), solo);
@@ -208,12 +224,12 @@ describe('LinkedPolicyRepository.put is atomic', () => {
 
   it('the store never holds the grant missing or doubled while put runs', async () => {
     const ds = new WatchedDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(solo);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, solo);
 
     ds.watchedId = solo.id;
     const updated: AccessGrant = rev({ ...solo, validity: { until: '2026-10-31T00:00:00.000Z' } });
-    await repository.put(updated);
+    await written(repository, updated);
 
     expect(ds.states.length).toBeGreaterThan(0);
     for (const state of ds.states) expect(state).toHaveLength(1);
@@ -222,28 +238,32 @@ describe('LinkedPolicyRepository.put is atomic', () => {
 
   it('concurrent puts of one grant leave exactly one consistent grant, with no gap on the way', async () => {
     const ds = new WatchedDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(solo);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, solo);
 
     ds.watchedId = solo.id;
     const first: AccessGrant = rev({ ...solo, validity: { until: '2026-10-01T00:00:00.000Z' } });
     const second: AccessGrant = rev({ ...solo, actions: ['documents.read'], validity: { from: '2026-08-05T00:00:00.000Z' } });
-    await Promise.all([repository.put(first), repository.put(second)]);
+    const outcomes = await Promise.allSettled([written(repository, first), written(repository, second)]);
 
     for (const state of ds.states) expect(state).toHaveLength(1);
     const rows = await storedGrant(ds, solo.id);
     const winner = rows[0]?.payload === serializeGrant(first) ? first : second;
     expectConsistent(rows, winner);
+    // Both carry the same revisedAt. The one that lands second finds a revision with that stamp
+    // already stored, and a stamp is not reused for another change: it is refused, whole.
+    const refused = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
+    expect(refused.map(({ reason }) => (reason as GrantWriteError).code)).toEqual(['revision-unattributed']);
   });
 });
 
 describe('a revocation is final', () => {
   it('put() over a revoked grant is refused and changes nothing', async () => {
-    const repository = new LinkedPolicyRepository(new InMemoryDataset());
-    await repository.put(solo);
-    const revoked = await repository.revokeAsEvent(solo.id, REVOCATION);
+    const repository = new LinkedPolicyRepository(new InMemoryDataset(), { clock });
+    await written(repository, solo);
+    const revoked = await revokedAt(repository, solo.id, REVOCATION);
 
-    const error = await repository.put({ ...solo, actions: ['documents.read'] }).then(() => undefined, (caught: unknown) => caught);
+    const error = await written(repository, { ...solo, actions: ['documents.read'] }).then(() => undefined, (caught: unknown) => caught);
 
     expect((error as GrantWriteError)?.code).toBe('revoked');
     expect(await repository.grantById(solo.id)).toEqual(revoked);
@@ -251,22 +271,22 @@ describe('a revocation is final', () => {
 
   it('a put that races a revocation never undoes it', async () => {
     const ds = new WatchedDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(solo);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, solo);
     const cascade = { ...REVOCATION, includeDelegated: true };
     // The revocation lands after the put has read the grant and before its write lands.
-    ds.beforeGrantWrite = async () => { await repository.revokeAsEvent(solo.id, cascade); };
+    ds.beforeGrantWrite = async () => { await revokedAt(repository, solo.id, cascade); };
 
-    const error = await repository.put({ ...solo, actions: ['documents.read'] }).then(() => undefined, (caught: unknown) => caught);
+    const error = await written(repository, { ...solo, actions: ['documents.read'] }).then(() => undefined, (caught: unknown) => caught);
 
     expect((error as GrantWriteError)?.code).toBe('revoked');
     expect((await repository.grantById(solo.id))?.revocation).toEqual(cascade);
   });
 
   it('derivedFrom never changes: put() refuses to add, move or drop it', async () => {
-    const repository = new LinkedPolicyRepository(new InMemoryDataset());
+    const repository = new LinkedPolicyRepository(new InMemoryDataset(), { clock });
     const other: AccessGrant = { ...parent, id: 'urn:grant:put:other-parent' };
-    for (const entry of [parent, other, child, solo]) await repository.put(entry);
+    for (const entry of [parent, other, child, solo]) await written(repository, entry);
     const { derivedFrom: _dropped, ...withoutParent } = child;
     const attempts: AccessGrant[] = [
       { ...child, derivedFrom: { grantId: other.id, depth: 1 } },
@@ -274,7 +294,7 @@ describe('a revocation is final', () => {
       { ...solo, derivedFrom: { grantId: parent.id, depth: 1 } },
     ];
     for (const attempt of attempts) {
-      const error = await repository.put(attempt).then(() => undefined, (caught: unknown) => caught);
+      const error = await written(repository, attempt).then(() => undefined, (caught: unknown) => caught);
       expect((error as GrantWriteError)?.code).toBe('derivation-changed');
     }
     expect(await repository.grantById(child.id)).toEqual(child);
@@ -283,18 +303,18 @@ describe('a revocation is final', () => {
 
 describe('LinkedPolicyRepository.revoke (hard delete)', () => {
   it('answers whether it deleted', async () => {
-    const repository = new LinkedPolicyRepository(new InMemoryDataset());
-    await repository.put(solo);
+    const repository = new LinkedPolicyRepository(new InMemoryDataset(), { clock });
+    await written(repository, solo);
     expect(await repository.revoke(solo.id)).toBe(true);
     expect(await repository.revoke(solo.id)).toBe(false);
   });
 
   it('a grant derived while the delete runs is not orphaned: the delete is refused', async () => {
     const ds = new WatchedDataset();
-    const repository = new LinkedPolicyRepository(ds);
-    await repository.put(parent);
+    const repository = new LinkedPolicyRepository(ds, { clock });
+    await written(repository, parent);
     // The child lands after the delete has checked for live children and before the delete lands.
-    ds.beforeGrantWrite = async () => { await repository.put(child); };
+    ds.beforeGrantWrite = async () => { await written(repository, child); };
 
     const error = await repository.revoke(parent.id).then(() => undefined, (caught: unknown) => caught);
 
@@ -339,7 +359,7 @@ describe('LinkedPolicyRepository writes on a SPARQL store', () => {
 
   it('a new grant is one update that never touches links pointing at it', async () => {
     const ds = new RecordingSparqlDataset(undefined, solo);
-    await new LinkedPolicyRepository(ds).put(solo);
+    await written(new LinkedPolicyRepository(ds, { clock }), solo);
 
     const updates = grantUpdates(ds, solo.id);
     expect(updates).toHaveLength(1);
@@ -349,7 +369,7 @@ describe('LinkedPolicyRepository writes on a SPARQL store', () => {
   it('an existing grant is replaced by one update, conditional on what was read', async () => {
     const updated: AccessGrant = rev({ ...solo, validity: { until: '2026-11-01T00:00:00.000Z' } });
     const ds = new RecordingSparqlDataset(solo, updated);
-    await new LinkedPolicyRepository(ds).put(updated);
+    await written(new LinkedPolicyRepository(ds, { clock }), updated);
 
     const updates = grantUpdates(ds, solo.id);
     expect(updates).toHaveLength(1);
@@ -362,7 +382,7 @@ describe('LinkedPolicyRepository writes on a SPARQL store', () => {
   it('a revocation is one conditional update of the payload', async () => {
     const revoked: AccessGrant = { ...solo, revocation: REVOCATION };
     const ds = new RecordingSparqlDataset(solo, revoked);
-    await new LinkedPolicyRepository(ds).revokeAsEvent(solo.id, REVOCATION);
+    await revokedAt(new LinkedPolicyRepository(ds, { clock }), solo.id, REVOCATION);
 
     const updates = grantUpdates(ds, solo.id);
     expect(updates).toHaveLength(1);
@@ -372,14 +392,14 @@ describe('LinkedPolicyRepository writes on a SPARQL store', () => {
 
   it('bumps the policy version in one update', async () => {
     const ds = new RecordingSparqlDataset(undefined, solo);
-    await new LinkedPolicyRepository(ds).put(solo);
+    await written(new LinkedPolicyRepository(ds, { clock }), solo);
 
     expect(ds.updates.filter((sparql) => sparql.includes('<https://data.create.now/access#registry>'))).toHaveLength(1);
   });
 
   it('a hard delete reads only the grant\'s own descendants, never the whole ledger', async () => {
     const ds = new RecordingSparqlDataset(solo);
-    await new LinkedPolicyRepository(ds).revoke(solo.id);
+    await new LinkedPolicyRepository(ds, { clock }).revoke(solo.id);
 
     const grantSelects = ds.selects.filter((sparql) => sparql.includes('access#AccessGrant>'));
     expect(grantSelects.length).toBeGreaterThan(0);

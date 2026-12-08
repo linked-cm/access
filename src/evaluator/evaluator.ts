@@ -20,7 +20,10 @@
  *     `includeDelegated`. Every ancestor's conditions apply to the request too.
  *     A parent that ended (revoked, expired, its holder left the position) does
  *     not void what it gave BEFORE it ended: its record still bounds it.
- *  6. Explicit deny wins: any surviving `prohibit` defeats every permit.
+ *     A derived grant is permit-only: a derived `prohibit` in stored data is an
+ *     invalid link (`derived-prohibit` in `delegations`) — it denies nothing.
+ *  6. Explicit deny wins: any surviving `prohibit` (always a root grant) defeats
+ *     every permit.
  */
 import {
   type AccessCondition, type AccessDecision, type AccessGrant, type AccessRequest,
@@ -259,12 +262,14 @@ export function holderCheck(parent: AccessGrant, delegator: string, at: string, 
   const instant = instantTime(at);
   const covering = answer.records.filter((holding) => {
     try {
-      return Boolean(holding) && holding.holder === delegator && holdingMatches(holding, parent.assignee, parent.assigneeKind) && heldAt(holding, instant);
+      // `selfAssigned` must be a boolean: a record that does not say is malformed, and does not count.
+      return Boolean(holding) && typeof holding.selfAssigned === 'boolean' && holding.holder === delegator && holdingMatches(holding, parent.assignee, parent.assigneeKind) && heldAt(holding, instant);
     } catch {
       return false;
     }
   });
   if (covering.length === 0) return { holds: false, reason: 'not-holder', legacy };
+  // Self-assigned only when every record that covers the instant is: a properly issued one counts.
   return { holds: true, selfAssigned: covering.every((holding) => holding.selfAssigned === true), legacy };
 }
 
@@ -284,8 +289,10 @@ const BROKEN = broken('chain');
  * The delegation verdict for `grant`, from grants `lookup` already has (pure, synchronous). Fail
  * closed: a derived grant holds only when, at every link up to its root,
  *
- * - the parent is present, a `permit`, delegable with attenuation bounds, and not revoked with
- *   `includeDelegated`;
+ * - the grant itself is a `permit` (derived grants are permit-only: a derived `prohibit` is void,
+ *   reason `derived-prohibit`);
+ * - the parent is present, a `permit`, delegable with attenuation bounds (an integer `maxDepth` >= 1),
+ *   and not revoked with `includeDelegated`;
  * - the child sits inside the parent's record: actions ⊆ attenuation actions, parent target ⊇ child
  *   target, child `until` ≤ parent `until`, not in force before the parent's `from`;
  * - the child was granted while the parent was in force: `grantedAt` not before the parent's
@@ -331,21 +338,27 @@ function linkState(
   memo: Map<string, ChainState>,
   holdings?: HoldingLookup,
 ): ChainState {
+  // A delegate can pass access on, never block someone: a derived prohibit is not a delegated grant.
+  if (grant.effect !== 'permit') return broken('derived-prohibit');
   if (!Number.isInteger(depth) || depth < 1 || depth > MAX_DELEGATION_DEPTH || grantId === grant.id) return BROKEN;
   const parent = lookup(grantId);
   if (!parent) return BROKEN;
   // Checked before walking further up, so the walk is never longer than `depth` links.
   if (depth !== (parent.derivedFrom?.depth ?? 0) + 1) return BROKEN;
   const above = chainState(parent, lookup, at, memo, holdings);
-  if (!above.holds) return broken(above.reason ?? 'chain', above.selfAssigned, above.legacy);
+  // A prohibit above is a broken chain for this grant; `derived-prohibit` names only the prohibit itself.
+  if (!above.holds) return broken(above.reason === 'derived-prohibit' ? 'chain' : above.reason ?? 'chain', above.selfAssigned, above.legacy);
   // Who held the parent when this grant was given? (A holding proves only that.)
   const holder = holderCheck(parent, grant.provenance.grantedBy, grant.provenance.grantedAt, holdings);
   const legacy = above.legacy || holder.legacy;
   if ('reason' in holder) return broken(holder.reason, above.selfAssigned, legacy);
   const selfAssigned = above.selfAssigned || holder.selfAssigned;
   if (parent.revocation?.includeDelegated || !linkHolds(grant, parent, at)) return broken('chain', selfAssigned, legacy);
-  const depthCap = Math.min(above.depthCap, parent.delegation!.attenuation!.maxDepth);
-  if (depth > depthCap) return broken('chain', selfAssigned, legacy);
+  // Fail closed on a cap that is not a whole number (stored data the write checks never saw).
+  const maxDepth: unknown = parent.delegation!.attenuation!.maxDepth;
+  if (typeof maxDepth !== 'number' || !Number.isInteger(maxDepth) || maxDepth < 1) return broken('chain', selfAssigned, legacy);
+  const depthCap = Math.min(above.depthCap, maxDepth);
+  if (!(depth <= depthCap)) return broken('chain', selfAssigned, legacy);
   return { holds: true, selfAssigned, legacy, inherited: [...above.inherited, ...parent.conditions], depth, depthCap };
 }
 

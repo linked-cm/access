@@ -21,6 +21,13 @@ const OWNER = 'https://webid.example/owner';
 let now = '2026-08-01T00:00:00.000Z';
 const clock = () => now;
 
+/** Put a seed grant when it says it was granted (a write dates itself by the repository's clock). */
+async function seeded(repository: WritablePolicyRepository, grant: AccessGrant): Promise<void> {
+  const was = now;
+  now = grant.provenance.grantedAt;
+  try { await repository.put(grant); } finally { now = was; }
+}
+
 const parent = (overrides: Partial<AccessGrant> = {}): AccessGrant => ({
   id: 'urn:grant:narrow:parent', effect: 'permit', assignee: ALICE, assigneeKind: 'person',
   actions: ['documents.read', 'documents.review'], target: { kind: 'project', projectId: PROJECT }, conditions: [],
@@ -60,8 +67,8 @@ for (const [name, make] of repositories) {
       now = '2026-08-01T00:00:00.000Z';
       const repository = make();
       const readOnly = { actions: ['documents.read' as const], delegation: { delegable: true, attenuation: { actions: ['documents.read' as const], maxDepth: 2 } } };
-      await repository.put(parent());
-      await repository.put(child(readOnly));
+      await seeded(repository, parent());
+      await seeded(repository, child(readOnly));
       now = '2026-08-02T00:00:00.000Z';
       await revokeGrantAsEvent(repository, parent().id, { revokedBy: OWNER, revokedAt: now });
 
@@ -85,8 +92,9 @@ for (const [name, make] of repositories) {
     it('refuses each way of widening', async () => {
       now = '2026-08-01T00:00:00.000Z';
       const repository = make();
-      await repository.put(parent());
-      await repository.put(child());
+      await seeded(repository, parent());
+      await seeded(repository, child());
+      now = '2026-08-01T01:00:00.000Z';
       const widenings: Array<[string, AccessGrant]> = [
         ['an action added', child({ actions: ['documents.read', 'documents.review', 'documents.map'] })],
         ['a broader target', child({ target: { kind: 'project', projectId: PROJECT } })],
@@ -106,16 +114,18 @@ for (const [name, make] of repositories) {
     it('refuses turning delegation on', async () => {
       now = '2026-08-01T00:00:00.000Z';
       const repository = make();
-      await repository.put(parent());
-      await repository.put(child({ delegation: undefined }));
+      await seeded(repository, parent());
+      await seeded(repository, child({ delegation: undefined }));
+      now = '2026-08-01T01:00:00.000Z';
       expect(await code(() => repository.put(revised(child())))).toBe('widening-refused');
     });
 
     it('allows narrowing, even after the parent ended', async () => {
       now = '2026-08-01T00:00:00.000Z';
       const repository = make();
-      await repository.put(parent());
-      await repository.put(child());
+      await seeded(repository, parent());
+      await seeded(repository, child());
+      now = '2026-08-01T01:00:00.000Z';
       await revokeGrantAsEvent(repository, parent().id, { revokedBy: OWNER, revokedAt: now });
       const narrower = revised(child({
         validity: { from: '2026-08-01T12:00:00.000Z', until: '2026-08-02T00:00:00.000Z' },
@@ -129,7 +139,7 @@ for (const [name, make] of repositories) {
     it('a root grant is the app\'s to change, wider or narrower', async () => {
       now = '2026-08-01T00:00:00.000Z';
       const repository = make();
-      await repository.put(parent({ actions: ['documents.read'], delegation: undefined }));
+      await seeded(repository, parent({ actions: ['documents.read'], delegation: undefined }));
       await repository.put(revised(parent(), OWNER));
       expect((await repository.grantById(parent().id))?.actions).toEqual(['documents.read', 'documents.review']);
     });
@@ -139,7 +149,7 @@ for (const [name, make] of repositories) {
     it('a change without revisedBy and revisedAt is refused; an identical re-put is not a change', async () => {
       now = '2026-08-01T00:00:00.000Z';
       const repository = make();
-      await repository.put(parent());
+      await seeded(repository, parent());
       const changed = parent({ validity: { until: '2026-12-01T00:00:00.000Z' } });
       expect(await code(() => repository.put(changed))).toBe('revision-unattributed');
       await repository.put(parent());
@@ -147,13 +157,20 @@ for (const [name, make] of repositories) {
       expect((await repository.grantById(parent().id))?.provenance).toEqual({ grantedBy: OWNER, grantedAt: '2026-07-01T00:00:00.000Z', revisedBy: OWNER, revisedAt: now });
     });
 
-    it('revisedAt never goes back', async () => {
+    it('each revisedAt is strictly later than the one before, and near the repository clock', async () => {
       now = '2026-08-05T00:00:00.000Z';
       const repository = make();
-      await repository.put(parent());
+      await seeded(repository, parent());
       const until = (day: string) => parent({ validity: { until: `2026-12-${day}T00:00:00.000Z` } });
       await repository.put(revised(until('01'), OWNER, '2026-08-05T00:00:00.000Z'));
-      expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-04T00:00:00.000Z')))).toBe('revision-unattributed');
+      // The stamp of the first revision, sent again for another change; and one a minute before it.
+      expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-05T00:00:00.000Z')))).toBe('revision-unattributed');
+      expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-04T23:59:00.000Z')))).toBe('revision-unattributed');
+      // Further back than the clock allows.
+      expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-04T00:00:00.000Z')))).toBe('backdated');
+      // Dropping the stamp is a change too.
+      expect(await code(() => repository.put(until('01')))).toBe('revision-unattributed');
+      expect((await repository.grantById(parent().id))?.provenance.revisedAt).toBe('2026-08-05T00:00:00.000Z');
       expect(await code(() => repository.put(revised(until('02'), OWNER, '2026-08-05')))).toBe('invalid-instant');
     });
   });
@@ -164,7 +181,7 @@ for (const [name, make] of repositories) {
     it('refuses a revisedAt beyond the repository clock (a 2999 date would lock the grant)', async () => {
       now = '2026-08-05T00:00:00.000Z';
       const repository = make();
-      await repository.put(parent());
+      await seeded(repository, parent());
       const until = (day: string) => parent({ validity: { until: `2026-12-${day}T00:00:00.000Z` } });
       expect(await code(() => repository.put(revised(until('01'), OWNER, '2999-01-01T00:00:00.000Z')))).toBe('revision-in-future');
       // A little clock skew is fine.
@@ -183,10 +200,11 @@ for (const [name, make] of repositories) {
 
 describe('template re-application is attributed', () => {
   it('keeps who granted it and records who revised it', async () => {
-    now = '2026-09-01T00:00:00.000Z';
+    now = '2026-08-01T00:00:00.000Z';
     const repository = new InMemoryPolicyRepository({ clock });
     const scope = { kind: 'project' as const, projectId: PROJECT };
     await applyTemplate(repository, { template: 'viewer', assignee: BOB, assigneeKind: 'person', scope, grantedBy: ALICE, now: '2026-08-01T00:00:00.000Z', policyVersion: 1 });
+    now = '2026-09-01T00:00:00.000Z';
     await applyTemplate(repository, { template: 'admin', assignee: BOB, assigneeKind: 'person', scope, grantedBy: MALLORY, now: '2026-09-01T00:00:00.000Z', policyVersion: 2 });
     const [stored] = repository.allGrants();
     expect(stored.provenance).toMatchObject({ grantedBy: ALICE, grantedAt: '2026-08-01T00:00:00.000Z', revisedBy: MALLORY, revisedAt: '2026-09-01T00:00:00.000Z' });

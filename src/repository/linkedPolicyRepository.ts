@@ -34,7 +34,7 @@ import { type AccessGrant, type AccessRevocation, serializeGrant } from '../cont
 import { DelegationChecker } from '../evaluator/evaluator.js';
 import {
   DelegatedGrantsError, grantWriteRefusal, GrantWriteError, PolicyReadError, revokedIsHistory,
-  type PolicyRepositoryOptions, revocationAfter, type WritablePolicyRepository,
+  type PolicyRepositoryOptions, revocationAfter, revocationRefusal, type WritablePolicyRepository,
 } from '../evaluator/policyRepository.js';
 import { AccessGrantEntity, PolicyRegistryEntity } from '../shapes/AccessGrantEntity.js';
 import { grantFromPayload, grantToValues } from './grantMapping.js';
@@ -83,7 +83,10 @@ export class LinkedPolicyRepository implements WritablePolicyRepository {
     return this.clock();
   }
 
+  /** Throws `GrantWriteError` (and records nothing) when `revocationRefusal` says no. */
   async revokeAsEvent(grantId: string, revocation: AccessRevocation): Promise<AccessGrant | undefined> {
+    const refusal = revocationRefusal(grantId, revocation, this.clock());
+    if (refusal) throw refusal;
     return this.writeGrant(grantId, async (existing) => {
       if (!existing) return { result: undefined };
       const next = revocationAfter(existing, revocation);
