@@ -17,6 +17,8 @@ import {
   AccessContractError,
   canonicalSelector,
   type AccessGrant,
+  type AccessRevocation,
+  type AssigneeKind,
   type AccessSelector,
   type ActionName,
 } from '../contracts/access.js';
@@ -68,6 +70,8 @@ export interface PropertyRefinement {
 export interface ApplyTemplateInput {
   template: GrantTemplateId;
   assignee: string;
+  /** What the assignee is (see `AssigneeKind`): written on every grant the template produces. */
+  assigneeKind: AssigneeKind;
   /** Display hint recorded on provenance (e.g. the invite email) — see AccessProvenance.assigneeLabel. */
   assigneeLabel?: string;
   scope: AccessSelector;
@@ -98,6 +102,7 @@ export function templateGrants(input: ApplyTemplateInput): AccessGrant[] {
     id: templateGrantId(input.scope, input.assignee),
     effect: 'permit',
     assignee: input.assignee,
+    assigneeKind: input.assigneeKind,
     actions: [...template.actions],
     target: input.scope,
     conditions: [],
@@ -108,6 +113,7 @@ export function templateGrants(input: ApplyTemplateInput): AccessGrant[] {
     id: refinementGrantId(input.scope, input.assignee, refinement),
     effect: refinement.effect,
     assignee: input.assignee,
+    assigneeKind: input.assigneeKind,
     actions: [...refinement.actions],
     target: { kind: 'property', projectId: projectIdOf(input.scope), classIri: refinement.classIri, propertyIri: refinement.propertyIri },
     conditions: [],
@@ -134,13 +140,29 @@ export async function previewTemplateApplication(
   repository: WritablePolicyRepository,
   input: ApplyTemplateInput,
 ): Promise<TemplateChange[]> {
-  const wanted = templateGrants(input);
   const changes: TemplateChange[] = [];
-  const wantedIds = new Set(wanted.map(({ id }) => id));
-  for (const grant of wanted) {
-    const previous = await repository.grantById(grant.id);
-    changes.push(previous && !previous.revocation ? { kind: 'replace', grant, previous } : { kind: 'create', grant });
+  const wanted: AccessGrant[] = [];
+  for (const template of templateGrants(input)) {
+    const current = await currentGeneration(repository, template);
+    const { previous } = current;
+    // Who granted it and when are fixed once a grant exists: a replace keeps them, and records who
+    // revised it and when.
+    const grant = previous
+      ? {
+        ...current.grant,
+        provenance: {
+          ...current.grant.provenance,
+          grantedBy: previous.provenance.grantedBy,
+          grantedAt: previous.provenance.grantedAt,
+          revisedBy: input.grantedBy,
+          revisedAt: input.now,
+        },
+      }
+      : current.grant;
+    wanted.push(grant);
+    changes.push(previous ? { kind: 'replace', grant, previous } : { kind: 'create', grant });
   }
+  const wantedIds = new Set(wanted.map(({ id }) => id));
   // Pinned edits for this assignee+scope that the application does NOT carry:
   // they survive, and the preview says so.
   const existing = await repository.allGrants();
@@ -153,6 +175,27 @@ export async function previewTemplateApplication(
     changes.push({ kind: 'keep-pinned', grant });
   }
   return changes;
+}
+
+/** How many re-issues of one template grant are looked through before giving up. */
+const MAX_GENERATIONS = 1000;
+
+/**
+ * A revoked grant is final, so a template applied again after a revocation is written under the
+ * next free id: `<id>`, then `<id>:r2`, `<id>:r3`, … The current generation is the first that is
+ * absent (create) or not revoked (replace).
+ */
+async function currentGeneration(
+  repository: WritablePolicyRepository,
+  grant: AccessGrant,
+): Promise<{ grant: AccessGrant; previous?: AccessGrant }> {
+  for (let generation = 1; generation <= MAX_GENERATIONS; generation += 1) {
+    const id = generation === 1 ? grant.id : `${grant.id}:r${generation}`;
+    const previous = await repository.grantById(id);
+    if (!previous) return { grant: { ...grant, id } };
+    if (!previous.revocation) return { grant: { ...grant, id }, previous };
+  }
+  throw new AccessContractError(`grant ${grant.id} was revoked ${MAX_GENERATIONS} times; apply the template under a new scope or assignee`);
 }
 
 /** Apply = write exactly what the preview showed. Returns the changes applied. */
@@ -170,16 +213,24 @@ export async function applyTemplate(
 
 /**
  * T9c task 5 — revoke as a timestamped EVENT: the grant stays in the store
- * with `revocation` set (history keeps who/when) and stops evaluating.
+ * with `revocation` set (history keeps who/when) and stops evaluating. The
+ * repository records it in one conditional write (`revokeAsEvent`), so a
+ * concurrent put cannot undo it, and a revoked grant is final.
+ *
+ * Grants derived from it BEFORE the revocation keep evaluating, bounded by its
+ * record, unless the revocation says `includeDelegated: true`: then every grant
+ * below it, at any depth, is void.
+ *
+ * A first revocation's `revokedAt` must be an ISO instant near the repository's
+ * clock. Revoking an already revoked grant keeps the stored who and when,
+ * whatever the new call says and whenever it is made: the same revocation again
+ * changes nothing, and `includeDelegated` widens a plain one. It never narrows
+ * back.
  */
 export async function revokeGrantAsEvent(
   repository: WritablePolicyRepository,
   grantId: string,
-  revocation: { revokedBy: string; revokedAt: string },
+  revocation: AccessRevocation,
 ): Promise<AccessGrant | undefined> {
-  const grant = await repository.grantById(grantId);
-  if (!grant || grant.revocation) return grant;
-  const revoked: AccessGrant = { ...grant, revocation };
-  await repository.put(revoked);
-  return revoked;
+  return repository.revokeAsEvent(grantId, revocation);
 }

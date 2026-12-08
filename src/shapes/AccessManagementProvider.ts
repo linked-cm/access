@@ -34,7 +34,7 @@ export class AccessManagementProvider extends ShapeProvider {
     return accessManagementApi().applyTemplate({ ...input, actorWebId: actor(this) });
   }
 
-  async revokeGrant(input: { grantId: string; projectId: string }) {
+  async revokeGrant(input: { grantId: string; projectId: string; includeDelegated?: boolean }) {
     return accessManagementApi().revokeGrant({ ...input, actorWebId: actor(this) });
   }
 

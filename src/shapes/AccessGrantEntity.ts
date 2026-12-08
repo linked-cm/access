@@ -28,7 +28,7 @@ export class AccessGrantEntity extends Shape {
   static grantsForProject(input: { projectId: string }): Promise<any[]> { return Server.call(this, 'grantsForProject', input); }
   static previewTemplate(input: any): Promise<any[]> { return Server.call(this, 'previewTemplate', input); }
   static applyTemplate(input: any): Promise<any[]> { return Server.call(this, 'applyTemplate', input); }
-  static revokeGrant(input: { grantId: string; projectId: string }): Promise<any> { return Server.call(this, 'revokeGrant', input); }
+  static revokeGrant(input: { grantId: string; projectId: string; includeDelegated?: boolean }): Promise<any> { return Server.call(this, 'revokeGrant', input); }
   static effectiveForActor(input: { projectId: string; subjectWebId?: string }): Promise<any[]> { return Server.call(this, 'effectiveForActor', input); }
   static subjectsForTarget(input: { target: any }): Promise<any[]> { return Server.call(this, 'subjectsForTarget', input); }
   static resolveSubjects(input: { projectId: string; webIds: string[] }): Promise<Record<string, { name?: string; email?: string }>> { return Server.call(this, 'resolveSubjects', input); }
