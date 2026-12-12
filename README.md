@@ -46,6 +46,12 @@ along the whole chain, at every evaluation and when it is written:
   position, the grants it gave before that keep working. One that was already delegable then keeps its own
   delegation right, within its own record, and can still grant onward. An ended grant mints nothing: a grant derived
   after the parent ended never holds, and `put()` refuses one by the repository's clock.
+- **A holder gets nothing back from what they derive.** Revoking a holder's grant removes the holder's
+  access, so a derived grant never counts for the person who derived it (`provenance.grantedBy`), whatever it
+  is assigned to (themselves, their membership, a role or group they are in), and nobody derives from a grant
+  they derived. `put()` refuses a derived grant to its own `grantedBy` (`delegation-invalid`); one in stored
+  data holds nothing, and the decision lists it in `delegations` as `self-derived`. What a holder gave to
+  others stands, as above.
 - **`includeDelegated` cascades.** `revokeGrantAsEvent(repo, id, { revokedBy, revokedAt, includeDelegated: true })`
   voids every grant below, at any depth. Use it for compromise or misuse.
 - **Fixed once written.** A grant's `assignee`, `assigneeKind`, `provenance.grantedBy`,
@@ -68,6 +74,10 @@ along the whole chain, at every evaluation and when it is written:
   it in `unresolvedConditions`; a `permit` in that state grants nothing. "Cannot be checked" means no resolver,
   one that throws, or one that answers anything but `true` or `false` (`undefined`, `"no"`, `1`, …). A grant
   with a condition that is known to fail is simply out, and is not listed.
+- **Resolvers are told the grant's effect.** A resolver receives `(config, request, { effect })`. The boundary
+  resolver uses it for a class-, project- or workspace-wide request, where some records may sit inside the
+  boundary and some outside: a boundary-limited `permit` is not satisfied (it never widens into a blanket
+  one), and a boundary-limited `prohibit` is unresolved, so it denies.
 
 ## Upgrading to 0.3.0
 

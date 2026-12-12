@@ -327,7 +327,14 @@ export type DelegationFailure =
    * The derived grant is a `prohibit`. Derived grants are permit-only, so it is ignored: it denies
    * nothing (and permits nothing). Only a root grant can prohibit.
    */
-  | 'derived-prohibit';
+  | 'derived-prohibit'
+  /**
+   * The grant routes access back to the person who derived it: its assignee is its own
+   * `grantedBy`, it derives from a grant the same person derived, or (in a decision) the actor is
+   * the one who derived it. Revoking a holder's grant removes the holder's access, so a copy a holder
+   * gives themselves holds nothing.
+   */
+  | 'self-derived';
 
 export interface DelegationOutcome {
   grantId: string;

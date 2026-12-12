@@ -107,10 +107,11 @@ describe('AccessEvaluator', () => {
     const longerLife = grant({ id: 'urn:d3', validity: { until: '2026-12-01T00:00:00.000Z' }, derivedFrom: { grantId: parent.id, depth: 1 } });
     const tooDeep = grant({ id: 'urn:d4', validity: { until: '2026-09-01T00:00:00.000Z' }, derivedFrom: { grantId: parent.id, depth: 2 } });
     const within = grant({ id: 'urn:d5', validity: { until: '2026-08-30T00:00:00.000Z' }, derivedFrom: { grantId: parent.id, depth: 1 } });
+    const delegate = 'https://webid.email/id/delegate';
     for (const [derived, expected] of [[widerAction, false], [widerScope, false], [longerLife, false], [tooDeep, false], [within, true]] as const) {
-      // Re-granted by the parent's holder (the actor), who may derive from it.
-      const evaluator = harness([parent, { ...derived, provenance: { ...derived.provenance, grantedBy: actor } }]);
-      const decision = await evaluator.evaluate({ ...request(), context: context({ memberships: [] }), action: 'documents.read', target: derived.target });
+      // Granted to someone else by the parent's holder (the actor), who may derive from it.
+      const evaluator = harness([parent, { ...derived, assignee: delegate, provenance: { ...derived.provenance, grantedBy: actor } }]);
+      const decision = await evaluator.evaluate({ ...request(), context: context({ actorWebId: delegate, memberships: [] }), action: 'documents.read', target: derived.target });
       const contributed = decision.matchedGrantIds.includes(derived.id);
       expect(contributed).toBe(expected);
     }

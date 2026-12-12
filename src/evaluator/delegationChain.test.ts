@@ -339,13 +339,16 @@ describe('the whole chain is checked', () => {
 describe('cost', () => {
   const LENGTH = 200;
   const bounds = { delegable: true, attenuation: { actions: ['documents.read' as const], maxDepth: 1000 } };
-  // One holder for every level, so one evaluation sees all 200 grants as candidates.
+  // Two holders, handing it on to each other at every level (nobody derives to themselves). One
+  // evaluation by an observer who answers for both sees all 200 grants as candidates.
+  const assigneeAt = (level: number) => holder(level % 2 === 0 ? 'even' : 'odd');
   const deep = Array.from({ length: LENGTH }, (_, level) =>
     grant(`l${level}`, level > 0 ? `l${level - 1}` : undefined, level, {
       delegation: bounds,
-      assignee: holder('everyone'),
-      provenance: { grantedBy: holder('everyone'), grantedAt: '2026-08-01T00:00:00.000Z' },
+      assignee: assigneeAt(level),
+      provenance: { grantedBy: level > 0 ? assigneeAt(level - 1) : OWNER, grantedAt: '2026-08-01T00:00:00.000Z' },
     }));
+  const both = [holder('even'), holder('odd')].map((membership) => ({ id: membership, role: 'member', scope: { kind: 'project' as const, projectId: PROJECT } }));
 
   /** Counts the store reads by id. */
   function counted() {
@@ -358,7 +361,7 @@ describe('cost', () => {
 
   it(`one evaluation over a ${LENGTH}-link chain reads each grant at most once`, async () => {
     const { repository, reads } = counted();
-    const decision = await new AccessEvaluator(repository, {}, () => NOW).evaluate(readRequest('everyone'));
+    const decision = await new AccessEvaluator(repository, {}, () => NOW).evaluate(readRequest('observer', both));
     expect(decision.allowed).toBe(true);
     expect(decision.matchedGrantIds).toHaveLength(LENGTH);
     expect(reads()).toBeLessThanOrEqual(LENGTH);

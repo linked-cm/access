@@ -55,14 +55,17 @@ function targetInstanceIri(request: AccessRequest): string | undefined {
 }
 
 export function createBoundaryResolver(oracle: ContainmentOracle): ConditionResolver {
-  return async (config, request) => {
+  return async (config, request, subject) => {
     const parsed = parseConfig(config); // malformed config throws → UNRESOLVED, recorded
     const instanceIri = targetInstanceIri(request);
-    // A boundary condition on a non-instance target is NOT SATISFIED rather
-    // than unresolved: the question is answerable and the answer is "this
-    // grant does not cover class/project-wide requests" — a boundary-scoped
-    // permit must never widen into a blanket one.
-    if (!instanceIri) return false;
+    if (!instanceIri) {
+      // A boundary-scoped PERMIT does not cover a class- or project-wide request: not satisfied, so it
+      // never widens into a blanket one. A boundary-scoped PROHIBIT cannot be lifted that way: some of
+      // the records asked for may sit inside the boundary, so the condition is unresolved and the deny
+      // stands (fail closed). Without a subject (a direct call), it is unresolved too.
+      if (subject?.effect === 'permit') return false;
+      throw new Error('[access] a boundary condition cannot be answered for a non-instance target unless the grant is a permit');
+    }
     return oracle.contains(parsed.within, instanceIri, parsed.via);
   };
 }

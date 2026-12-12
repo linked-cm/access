@@ -7,7 +7,7 @@
  * membership carried it) and revoked grants are excluded from effective
  * access but remain available to history views via `allGrants`.
  */
-import { clockInstant, DelegationChecker, type HoldingResolver, selectorContains } from '../evaluator/evaluator.js';
+import { clockInstant, DelegationChecker, type HoldingResolver, selectorContains, withinValidity } from '../evaluator/evaluator.js';
 import type { AccessGrant, AccessSelector } from '../contracts/access.js';
 import type { WritablePolicyRepository } from '../evaluator/policyRepository.js';
 
@@ -18,9 +18,9 @@ export interface EffectiveGrantEntry {
 }
 
 /**
- * Not revoked, and the delegation chain holds at the repository's time (its `now()`, else the wall
- * clock) — the same chain check the evaluator runs, so a grant below a revocation with
- * `includeDelegated` is not listed as effective.
+ * Not revoked, inside its validity window, and the delegation chain holds at the repository's time
+ * (its `now()`, else the wall clock) — the same checks the evaluator runs, so an expired or
+ * not-yet-valid grant, or one below a revocation with `includeDelegated`, is not listed as effective.
  */
 async function liveGrants(
   repository: Pick<WritablePolicyRepository, 'grantById' | 'now'>,
@@ -33,7 +33,7 @@ async function liveGrants(
   const delegations = new DelegationChecker(repository, at, grants, holdings);
   const live: AccessGrant[] = [];
   for (const grant of grants) {
-    if (!grant.revocation && (await delegations.check(grant)).holds) live.push(grant);
+    if (withinValidity(grant, at) && (await delegations.check(grant)).holds) live.push(grant);
   }
   return live;
 }
@@ -43,7 +43,9 @@ export async function effectiveAccessForActor(
   repository: WritablePolicyRepository,
   input: { actorWebId: string; membershipIds: string[]; holdings?: HoldingResolver },
 ): Promise<EffectiveGrantEntry[]> {
-  const grants = await liveGrants(repository, await repository.grantsForActor(input.actorWebId, input.membershipIds), input.holdings);
+  const live = await liveGrants(repository, await repository.grantsForActor(input.actorWebId, input.membershipIds), input.holdings);
+  // As in a decision: what the actor derived never counts for the actor.
+  const grants = live.filter((grant) => !(grant.derivedFrom && grant.provenance.grantedBy === input.actorWebId));
   const memberships = new Set(input.membershipIds);
   return grants
     .map((grant) => ({
@@ -84,6 +86,6 @@ export async function grantHistoryForProject(
   const grants = await repository.allGrants();
   return grants.filter((grant) =>
     ('projectId' in grant.target && grant.target.projectId === projectId) ||
-    (grant.target.kind === 'workspace' && projectId.startsWith(grant.target.workspaceId)),
+    (grant.target.kind === 'workspace' && projectId.startsWith(`${grant.target.workspaceId}/`)),
   );
 }

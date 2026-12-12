@@ -25,6 +25,8 @@
  *     not void what it gave BEFORE it ended: its record still bounds it.
  *     A derived grant is permit-only: a derived `prohibit` in stored data is an
  *     invalid link (`derived-prohibit` in `delegations`) — it denies nothing.
+ *     A derived grant never counts for the person who derived it, and nobody derives from a
+ *     grant they derived (`self-derived`): revoking a holder's grant removes the holder's access.
  *  6. Explicit deny wins: any surviving `prohibit` (always a root grant) defeats
  *     every permit.
  */
@@ -74,13 +76,25 @@ export interface AccessEvaluatorOptions {
   holdings?: HoldingResolver;
 }
 
+/** What a resolver is told about the grant whose condition it answers. */
+export interface ConditionSubject {
+  /**
+   * The effect of the grant being checked. A question that has no single answer for the request
+   * (a class-wide read where only some records match) is "no" for a `permit` (it must not widen) but
+   * cannot lift a `prohibit`: the resolver then answers unresolved, and the deny stands.
+   */
+  effect: AccessGrant['effect'];
+}
+
 /**
  * A condition resolver: `true` = satisfied, `false` = failed. A throw, or any other answer
  * (`undefined`, `null`, a string, a number, an object), is UNRESOLVED — never a yes and never a no.
+ * The evaluator passes `subject` (the grant's effect); resolvers written without it keep working.
  */
 export type ConditionResolver = (
   config: Record<string, unknown>,
   request: AccessRequest,
+  subject?: ConditionSubject,
 ) => Promise<boolean>;
 
 /**
@@ -133,7 +147,12 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       if (!withinValidity(grant, evaluatedAt)) continue;
       if (!grant.actions.includes(request.action)) continue;
       if (!selectorContains(grant.target, request.target)) continue;
-      const delegation = await delegations.check(grant);
+      const checked = await delegations.check(grant);
+      // Revoking a holder's grant removes the holder's access: what they derived holds for others, never
+      // for themselves, whatever it is assigned to (themselves, their membership, a role or group they are in).
+      const delegation: DelegationVerdict = grant.derivedFrom && grant.provenance.grantedBy === request.context.actorWebId
+        ? { ...checked, holds: false, reason: checked.holds ? 'self-derived' : checked.reason }
+        : checked;
       if (grant.derivedFrom) {
         delegationOutcomes.push({
           grantId: grant.id,
@@ -154,7 +173,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       let failed = false;
       const unchecked: string[] = [];
       for (const condition of [...delegation.inherited, ...grant.conditions]) {
-        const outcome = await this.evaluateCondition(condition, request);
+        const outcome = await this.evaluateCondition(condition, request, { effect: grant.effect });
         if (outcome.unresolved) unchecked.push(outcome.unresolved);
         else if (!outcome.satisfied) { failed = true; break; }
       }
@@ -181,7 +200,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
     };
   }
 
-  private async evaluateCondition(condition: AccessCondition, request: AccessRequest): Promise<ConditionOutcome> {
+  private async evaluateCondition(condition: AccessCondition, request: AccessRequest, subject: ConditionSubject): Promise<ConditionOutcome> {
     switch (condition.kind) {
       case 'role': {
         const roles = new Set(request.context.memberships.map(({ role }) => role));
@@ -199,7 +218,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
         const resolver = this.resolvers[condition.resolver];
         if (!resolver) return { satisfied: false, unresolved: condition.resolver };
         try {
-          const answer: unknown = await resolver(condition.config, request);
+          const answer: unknown = await resolver(condition.config, request, subject);
           // Only a boolean is an answer: anything else neither satisfies a permit nor lifts a prohibit.
           if (answer !== true && answer !== false) return { satisfied: false, unresolved: condition.resolver };
           return { satisfied: answer };
@@ -319,6 +338,8 @@ const BROKEN = broken('chain');
  *
  * - the grant itself is a `permit` (derived grants are permit-only: a derived `prohibit` is void,
  *   reason `derived-prohibit`);
+ * - the grant is not assigned to its own `grantedBy`, and does not derive from a grant the same
+ *   person derived (`self-derived`);
  * - the parent is present, a `permit`, delegable with attenuation bounds (an integer `maxDepth` >= 1),
  *   and not revoked with `includeDelegated`;
  * - the child sits inside the parent's record: actions ⊆ attenuation actions, parent target ⊇ child
@@ -368,9 +389,13 @@ function linkState(
 ): ChainState {
   // A delegate can pass access on, never block someone: a derived prohibit is not a delegated grant.
   if (grant.effect !== 'permit') return broken('derived-prohibit');
+  // A copy a holder gives themselves is not a delegation: it would outlive a plain revocation of their grant.
+  if (grant.assignee === grant.provenance.grantedBy) return broken('self-derived');
   if (!Number.isInteger(depth) || depth < 1 || depth > MAX_DELEGATION_DEPTH || grantId === grant.id) return BROKEN;
   const parent = lookup(grantId);
   if (!parent) return BROKEN;
+  // Nor may a holder derive from a grant they derived: what they hand on comes from a grant they hold.
+  if (parent.derivedFrom && parent.provenance.grantedBy === grant.provenance.grantedBy) return broken('self-derived');
   // Checked before walking further up, so the walk is never longer than `depth` links.
   if (depth !== (parent.derivedFrom?.depth ?? 0) + 1) return BROKEN;
   const above = chainState(parent, lookup, at, memo, holdings);
@@ -500,7 +525,8 @@ export async function delegationHolds(
   return (await new DelegationChecker(repository, at, [], holdings).check(grant)).holds;
 }
 
-function withinValidity(grant: AccessGrant, at: string): boolean {
+/** Is the grant in force at `at`: not revoked, and inside its validity window? */
+export function withinValidity(grant: AccessGrant, at: string): boolean {
   // A revoked grant is dead at ANY instant — even one inside its validity
   // window and even for evaluations dated before the revocation: history is
   // for audit, not for retroactive decisions.
