@@ -339,16 +339,16 @@ describe('the whole chain is checked', () => {
 describe('cost', () => {
   const LENGTH = 200;
   const bounds = { delegable: true, attenuation: { actions: ['documents.read' as const], maxDepth: 1000 } };
-  // Two holders, handing it on to each other at every level (nobody derives to themselves). One
-  // evaluation by an observer who answers for both sees all 200 grants as candidates.
-  const assigneeAt = (level: number) => holder(level % 2 === 0 ? 'even' : 'odd');
+  // A different holder at every level, each handing it on to the next. One evaluation by an observer
+  // who presents every holder's id sees all 200 grants as candidates.
+  const assigneeAt = (level: number) => holder(`p${level}`);
   const deep = Array.from({ length: LENGTH }, (_, level) =>
     grant(`l${level}`, level > 0 ? `l${level - 1}` : undefined, level, {
       delegation: bounds,
       assignee: assigneeAt(level),
       provenance: { grantedBy: level > 0 ? assigneeAt(level - 1) : OWNER, grantedAt: '2026-08-01T00:00:00.000Z' },
     }));
-  const both = [holder('even'), holder('odd')].map((membership) => ({ id: membership, role: 'member', scope: { kind: 'project' as const, projectId: PROJECT } }));
+  const both = Array.from({ length: LENGTH }, (_, level) => assigneeAt(level)).map((membership) => ({ id: membership, role: 'member', scope: { kind: 'project' as const, projectId: PROJECT } }));
 
   /** Counts the store reads by id. */
   function counted() {
@@ -363,7 +363,10 @@ describe('cost', () => {
     const { repository, reads } = counted();
     const decision = await new AccessEvaluator(repository, {}, () => NOW).evaluate(readRequest('observer', both));
     expect(decision.allowed).toBe(true);
-    expect(decision.matchedGrantIds).toHaveLength(LENGTH);
+    // The observer holds the root, so nothing below it counts for them too; every link is still judged.
+    expect(decision.matchedGrantIds).toEqual([id('l0')]);
+    expect(decision.delegations).toHaveLength(LENGTH - 1);
+    expect(decision.delegations?.every(({ reason }) => reason === 'self-derived')).toBe(true);
     expect(reads()).toBeLessThanOrEqual(LENGTH);
   });
 

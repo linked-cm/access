@@ -26,6 +26,7 @@ async function liveGrants(
   repository: Pick<WritablePolicyRepository, 'grantById' | 'now'>,
   grants: AccessGrant[],
   holdings?: HoldingResolver,
+  actor?: { actorWebId: string; membershipIds: string[] },
 ): Promise<AccessGrant[]> {
   // Through the same check as every other clock: a repository whose `now()` is not an instant is a
   // configuration error (`PolicyClockError`), not a view computed against no time at all.
@@ -33,7 +34,12 @@ async function liveGrants(
   const delegations = new DelegationChecker(repository, at, grants, holdings);
   const live: AccessGrant[] = [];
   for (const grant of grants) {
-    if (withinValidity(grant, at) && (await delegations.check(grant)).holds) live.push(grant);
+    if (!withinValidity(grant, at)) continue;
+    const verdict = await delegations.check(grant);
+    if (!verdict.holds) continue;
+    // As in a decision: a grant never counts for anyone who held a link above it.
+    if (actor && grant.derivedFrom && (await delegations.isUpstream(verdict, actor.actorWebId, actor.membershipIds, grant.assignee)) !== false) continue;
+    live.push(grant);
   }
   return live;
 }
@@ -43,9 +49,7 @@ export async function effectiveAccessForActor(
   repository: WritablePolicyRepository,
   input: { actorWebId: string; membershipIds: string[]; holdings?: HoldingResolver },
 ): Promise<EffectiveGrantEntry[]> {
-  const live = await liveGrants(repository, await repository.grantsForActor(input.actorWebId, input.membershipIds), input.holdings);
-  // As in a decision: what the actor derived never counts for the actor.
-  const grants = live.filter((grant) => !(grant.derivedFrom && grant.provenance.grantedBy === input.actorWebId));
+  const grants = await liveGrants(repository, await repository.grantsForActor(input.actorWebId, input.membershipIds), input.holdings, input);
   const memberships = new Set(input.membershipIds);
   return grants
     .map((grant) => ({

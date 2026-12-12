@@ -148,11 +148,13 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       if (!grant.actions.includes(request.action)) continue;
       if (!selectorContains(grant.target, request.target)) continue;
       const checked = await delegations.check(grant);
-      // Revoking a holder's grant removes the holder's access: what they derived holds for others, never
-      // for themselves, whatever it is assigned to (themselves, their membership, a role or group they are in).
-      const delegation: DelegationVerdict = grant.derivedFrom && grant.provenance.grantedBy === request.context.actorWebId
-        ? { ...checked, holds: false, reason: checked.holds ? 'self-derived' : checked.reason }
-        : checked;
+      // Revoking a holder's grant removes the holder's access: what came down a chain holds for others,
+      // never for anyone who already held a link above it (see `DelegationChecker.isUpstream`).
+      let delegation: DelegationVerdict = checked;
+      if (grant.derivedFrom && checked.holds) {
+        const upstream = await delegations.isUpstream(checked, request.context.actorWebId, membershipIds, grant.assignee);
+        if (upstream !== false) delegation = { ...checked, holds: false, reason: upstream === true ? 'self-derived' : upstream };
+      }
       if (grant.derivedFrom) {
         delegationOutcomes.push({
           grantId: grant.id,
@@ -245,6 +247,13 @@ export interface DelegationVerdict {
   legacy?: boolean;
   /** Every ancestor's conditions, root first: the grant applies only where they all hold too. */
   inherited: AccessCondition[];
+  /**
+   * Who held a link above this grant's holder: every ancestor's assignee and every link's
+   * `grantedBy` (a root's granter is not a holder). A grant never counts for any of them.
+   */
+  upstream?: readonly string[];
+  /** The people among `upstream`: every `grantedBy`, and the assignees of person grants. */
+  upstreamPersons?: readonly string[];
 }
 
 /** What is known about one holder's holdings for one assignee: the records, or why there are none. */
@@ -325,15 +334,40 @@ export function holderCheck(parent: AccessGrant, delegator: string, at: string, 
 }
 
 interface ChainState extends DelegationVerdict {
+  upstream: readonly string[];
+  upstreamPersons: readonly string[];
   /** The grant's depth: 0 for a root, its parent's plus one below. */
   depth: number;
   /** The smallest `maxDepth` of every ancestor: the deepest a grant below may sit. */
   depthCap: number;
 }
 
-const ROOT: ChainState = { holds: true, selfAssigned: false, legacy: false, inherited: [], depth: 0, depthCap: Infinity };
+const ROOT: ChainState = { holds: true, selfAssigned: false, legacy: false, inherited: [], upstream: [], upstreamPersons: [], depth: 0, depthCap: Infinity };
 const broken = (reason: DelegationFailure, selfAssigned = false, legacy = false): ChainState =>
-  ({ holds: false, reason, selfAssigned, legacy, inherited: [], depth: -1, depthCap: 0 });
+  ({ holds: false, reason, selfAssigned, legacy, inherited: [], upstream: [], upstreamPersons: [], depth: -1, depthCap: 0 });
+
+/** Is `assignee` of a grant held by a person under that IRI (a person grant, or one written before kinds)? */
+const personAssignee = (grant: AccessGrant) => grant.assigneeKind === 'person' || grant.assigneeKind === undefined;
+
+/** Who sits above `child`'s holder, from its parent's state: the parent's upstream, its assignee, the delegator. */
+function upstreamOf(child: AccessGrant, parent: AccessGrant, above: ChainState): { upstream: string[]; persons: string[] } {
+  const upstream = new Set([...above.upstream, parent.assignee, child.provenance.grantedBy]);
+  const persons = new Set([...above.upstreamPersons, child.provenance.grantedBy, ...(personAssignee(parent) ? [parent.assignee] : [])]);
+  return { upstream: [...upstream], persons: [...persons] };
+}
+
+/** Did any of `persons` hold the membership `membership` at `at`? Undefined: the holdings are not known. */
+function membershipHeldBy(persons: readonly string[], membership: string, at: string, holdings?: HoldingLookup): boolean | 'no-holding-resolver' | 'holding-resolver-failed' {
+  const instant = instantTime(at);
+  for (const person of persons) {
+    const answer = holdings?.(person, membership, 'membership') ?? { failure: 'no-holding-resolver' as const };
+    if ('failure' in answer) return answer.failure;
+    if (answer.records.some((holding) => {
+      try { return Boolean(holding) && holding.holder === person && holdingMatches(holding, membership, 'membership') && heldAt(holding, instant); } catch { return false; }
+    })) return true;
+  }
+  return false;
+}
 const BROKEN = broken('chain');
 
 /**
@@ -364,8 +398,8 @@ export function delegationVerdict(
   memo: Map<string, ChainState> = new Map(),
   holdings?: HoldingLookup,
 ): DelegationVerdict {
-  const { holds, reason, selfAssigned, legacy, inherited } = chainState(grant, lookup, at, memo, holdings);
-  return { holds, ...(reason ? { reason } : {}), selfAssigned, legacy, inherited };
+  const { holds, reason, selfAssigned, legacy, inherited, upstream, upstreamPersons } = chainState(grant, lookup, at, memo, holdings);
+  return { holds, ...(reason ? { reason } : {}), selfAssigned, legacy, inherited, upstream, upstreamPersons };
 }
 
 function chainState(
@@ -393,18 +427,25 @@ function linkState(
 ): ChainState {
   // A delegate can pass access on, never block someone: a derived prohibit is not a delegated grant.
   if (grant.effect !== 'permit') return broken('derived-prohibit');
-  // A copy a holder gives themselves is not a delegation: it would outlive a plain revocation of their grant.
-  if (grant.assignee === grant.provenance.grantedBy) return broken('self-derived');
   if (!Number.isInteger(depth) || depth < 1 || depth > MAX_DELEGATION_DEPTH || grantId === grant.id) return BROKEN;
   const parent = lookup(grantId);
   if (!parent) return BROKEN;
-  // Nor may a holder derive from a grant they derived: what they hand on comes from a grant they hold.
-  if (parent.derivedFrom && parent.provenance.grantedBy === grant.provenance.grantedBy) return broken('self-derived');
   // Checked before walking further up, so the walk is never longer than `depth` links.
   if (depth !== (parent.derivedFrom?.depth ?? 0) + 1) return BROKEN;
   const above = chainState(parent, lookup, at, memo, holdings);
   // A prohibit above is a broken chain for this grant; `derived-prohibit` names only the prohibit itself.
   if (!above.holds) return broken(above.reason === 'derived-prohibit' ? 'chain' : above.reason ?? 'chain', above.selfAssigned, above.legacy);
+  // Nothing comes back up a chain. A delegator who already held a link above the parent's holder
+  // hands on nothing (B minting from what came back to B), and a grant to anyone who already held a
+  // link above it is void: to the delegator themselves, back round a chain (B→C→B), or to a
+  // membership one of them holds.
+  const { upstream, persons } = upstreamOf(grant, parent, above);
+  if (above.upstream.includes(grant.provenance.grantedBy) || upstream.includes(grant.assignee)) return broken('self-derived', above.selfAssigned, above.legacy);
+  if (grant.assigneeKind === 'membership') {
+    const held = membershipHeldBy(persons, grant.assignee, at, holdings);
+    if (held === true) return broken('self-derived', above.selfAssigned, above.legacy);
+    if (held !== false) return broken(held, above.selfAssigned, above.legacy);
+  }
   // Who held the parent when this grant was given? (A holding proves only that.)
   const holder = holderCheck(parent, grant.provenance.grantedBy, grant.provenance.grantedAt, holdings);
   const legacy = above.legacy || holder.legacy;
@@ -416,7 +457,7 @@ function linkState(
   if (typeof maxDepth !== 'number' || !Number.isInteger(maxDepth) || maxDepth < 1) return broken('chain', selfAssigned, legacy);
   const depthCap = Math.min(above.depthCap, maxDepth);
   if (!(depth <= depthCap)) return broken('chain', selfAssigned, legacy);
-  return { holds: true, selfAssigned, legacy, inherited: [...above.inherited, ...parent.conditions], depth, depthCap };
+  return { holds: true, selfAssigned, legacy, inherited: [...above.inherited, ...parent.conditions], upstream, upstreamPersons: persons, depth, depthCap };
 }
 
 /** Instants compare as times, never as strings (offsets differ); undefined stays undefined. */
@@ -483,16 +524,70 @@ export class DelegationChecker {
 
   /** Read `grant`'s ancestors, and the holdings each link needs (each at most once). */
   async load(grant: AccessGrant): Promise<void> {
+    const chain: AccessGrant[] = [grant];
     let current: AccessGrant = grant;
     for (let steps = 0; current.derivedFrom && steps <= MAX_DELEGATION_DEPTH; steps += 1) {
       const parentId: string = current.derivedFrom.grantId;
       if (!this.loaded.has(parentId)) this.loaded.set(parentId, await this.repository.grantById(parentId));
       const parent = this.loaded.get(parentId);
-      if (!parent) return;
+      if (!parent) break;
       await this.loadHoldings(parent, current.provenance.grantedBy);
-      if (this.memo.has(parentId) || (parent.derivedFrom?.depth ?? 0) !== current.derivedFrom.depth - 1) return;
+      chain.push(parent);
+      if (this.memo.has(parentId) || (parent.derivedFrom?.depth ?? 0) !== current.derivedFrom.depth - 1) break;
       current = parent;
     }
+    // A derived grant to a membership: does anyone above it hold that membership? (Above a grant the
+    // checker already judged, its recorded upstream stands in for the links not re-read.)
+    const beyond = this.memo.get(chain[chain.length - 1]!.id)?.upstreamPersons ?? [];
+    for (let index = 0; index < chain.length; index += 1) {
+      const link = chain[index]!;
+      if (!link.derivedFrom || link.assigneeKind !== 'membership') continue;
+      const persons = new Set<string>(beyond);
+      for (let above = index; above < chain.length; above += 1) {
+        const upper = chain[above]!;
+        if (upper.derivedFrom) persons.add(upper.provenance.grantedBy);
+        if (above > index && personAssignee(upper)) persons.add(upper.assignee);
+      }
+      for (const person of persons) await this.loadHolding(person, link.assignee, 'membership');
+    }
+  }
+
+  /** Fetch `holder`'s holdings of `assignee` (once per holder, assignee and kind). */
+  private async loadHolding(holder: string, assignee: string, kind: AssigneeKind): Promise<void> {
+    const key = holdingKey(holder, assignee, kind);
+    if (this.holdingAnswers.has(key)) return;
+    if (!this.holdings) {
+      this.holdingAnswers.set(key, { failure: 'no-holding-resolver' });
+      return;
+    }
+    try {
+      const records = await this.holdings({ holder, assignee, kind });
+      this.holdingAnswers.set(key, { records: Array.isArray(records) ? records : [] });
+    } catch {
+      this.holdingAnswers.set(key, { failure: 'holding-resolver-failed' });
+    }
+  }
+
+  /**
+   * Is the acting principal someone who already held a link above this grant? True when the actor's
+   * WebID or a membership id it presents is in `upstream`, or when a person in `upstreamPersons`
+   * holds a membership the actor presents (an agent carrying that person's membership acts as them).
+   * The answer comes from the identities the evaluator already uses, never from comparing names.
+   * The membership check runs for a grant the actor reaches through a presented id (`assignee` is
+   * not the actor's WebID): a grant addressed to the actor's own WebID is theirs. When it runs with
+   * no holding resolver, it cannot be told: the failure is returned, and the grant does not count.
+   */
+  async isUpstream(verdict: DelegationVerdict, actorWebId: string, membershipIds: readonly string[], assignee?: string): Promise<boolean | 'no-holding-resolver' | 'holding-resolver-failed'> {
+    const upstream = new Set(verdict.upstream ?? []);
+    if (upstream.has(actorWebId) || membershipIds.some((id) => upstream.has(id))) return true;
+    if (assignee === actorWebId) return false;
+    const persons = verdict.upstreamPersons ?? [];
+    for (const membership of membershipIds) {
+      for (const person of persons) await this.loadHolding(person, membership, 'membership');
+      const held = membershipHeldBy(persons, membership, this.at, this.holdingLookup);
+      if (held !== false) return held;
+    }
+    return false;
   }
 
   /** Fetch what shows whether `delegator` held `parent` (once per delegator, assignee and kind). */

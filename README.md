@@ -46,12 +46,16 @@ along the whole chain, at every evaluation and when it is written:
   position, the grants it gave before that keep working. One that was already delegable then keeps its own
   delegation right, within its own record, and can still grant onward. An ended grant mints nothing: a grant derived
   after the parent ended never holds, and `put()` refuses one by the repository's clock.
-- **A holder gets nothing back from what they derive.** Revoking a holder's grant removes the holder's
-  access, so a derived grant never counts for the person who derived it (`provenance.grantedBy`), whatever it
-  is assigned to (themselves, their membership, a role or group they are in), and nobody derives from a grant
-  they derived. `put()` refuses a derived grant to its own `grantedBy` (`delegation-invalid`); one in stored
-  data holds nothing, and the decision lists it in `delegations` as `self-derived`. What a holder gave to
-  others stands, as above.
+- **Nothing comes back up a chain (owner to confirm).** Revoking a holder's grant removes the holder's access.
+  A derived grant counts for nobody who already held a link above it: an ancestor's assignee, or the
+  `grantedBy` of any link, at any depth. So a copy B gives themselves, a grant back round a chain (B→C→B), and a
+  grant to a membership one of them holds (by the holding records) are void, and nobody derives from a grant
+  they derived or got back. The decision resolves the actor through the identities it already uses: the
+  actor's WebID, the ids in `context.memberships`, and, for a grant reached through one of those ids, whether
+  an upstream person holds a presented membership (an agent carrying B's membership acts as B; this needs the
+  holding resolver, and fails closed without one). `put()` refuses such grants (`delegation-invalid`); stored
+  ones hold nothing (`self-derived` in `delegations`). What a holder gave to others stands: B→C→E keeps C and
+  E after B's plain revocation. Hosts must give each person one WebID: aliases are not resolved by name.
 - **`includeDelegated` cascades.** `revokeGrantAsEvent(repo, id, { revokedBy, revokedAt, includeDelegated: true })`
   voids every grant below, at any depth. Use it for compromise or misuse.
 - **Fixed once written.** A grant's `assignee`, `assigneeKind`, `provenance.grantedBy`,
@@ -78,6 +82,24 @@ along the whole chain, at every evaluation and when it is written:
   resolver uses it for a class-, project- or workspace-wide request, where some records may sit inside the
   boundary and some outside: a boundary-limited `permit` is not satisfied (it never widens into a blanket
   one), and a boundary-limited `prohibit` is unresolved, so it denies.
+
+## Upgrading to 0.4.0
+
+0.4.0 is stricter. Check these before taking it:
+
+- **Self-derived and round-trip grants stop working.** Stored grants that route access back to someone above
+  them in their chain (above) hold nothing, and `put()` refuses new ones.
+- **A derived grant to a membership needs the holding resolver**, to tell whether someone above holds that
+  membership; without one it fails closed (`no-holding-resolver`). So does a derived grant an actor reaches
+  through a presented membership or role id.
+- **`role` conditions need scoped memberships.** A membership without `scope`, or whose scope does not contain
+  the requested target, no longer satisfies a `role` condition.
+- **Boundary prohibits deny wide requests.** A boundary-limited `prohibit` is unresolved, so it denies, on any
+  class, property, capability, project or workspace request it covers, also where no record inside the
+  boundary is involved. Scope such a prohibit to the boundary's own class.
+- **Calling the boundary resolver directly** on a non-instance target without the third argument
+  (`{ effect }`) now throws (unresolved) instead of returning `false`. Pass `{ effect: 'permit' }` for the
+  old answer.
 
 ## Upgrading to 0.3.0
 

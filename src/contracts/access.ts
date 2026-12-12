@@ -329,10 +329,10 @@ export type DelegationFailure =
    */
   | 'derived-prohibit'
   /**
-   * The grant routes access back to the person who derived it: its assignee is its own
-   * `grantedBy`, it derives from a grant the same person derived, or (in a decision) the actor is
-   * the one who derived it. Revoking a holder's grant removes the holder's access, so a copy a holder
-   * gives themselves holds nothing.
+   * The grant routes access back up its chain: its assignee (or, in a decision, the actor) already held
+   * a link above it — an ancestor's assignee or any link's `grantedBy`, at any depth, or a person among
+   * them holds the membership it names — or its delegator got the parent back that way. Revoking a
+   * holder's grant removes the holder's access, so nothing they derived ever counts for them.
    */
   | 'self-derived';
 

@@ -9,8 +9,8 @@
  * A5: the management views listed expired and not-yet-valid grants, and a workspace by bare prefix.
  */
 import { describe, expect, it } from '@jest/globals';
-import type { AccessGrant, AccessRequest } from '../contracts/access.js';
-import { effectiveAccessForActor, grantHistoryForProject } from '../queries/effectiveAccess.js';
+import { type AccessGrant, type AccessRequest, serializeGrant } from '../contracts/access.js';
+import { effectiveAccessForActor, grantHistoryForProject, subjectsForTarget } from '../queries/effectiveAccess.js';
 import { createBoundaryResolver } from '../resolvers/boundary.js';
 import { AccessEvaluator, type HoldingResolver } from './evaluator.js';
 import { GrantWriteError, InMemoryPolicyRepository, type PolicyRepository } from './policyRepository.js';
@@ -215,5 +215,91 @@ describe('no role is global: a role in entity X gives nothing on entity Y (A4)',
     const inside = await new AccessEvaluator(stored([adminsOnly(X)]), {}, () => NOW)
       .evaluate({ ...asAdminOfX(X), target: { kind: 'class', projectId: X, classIri: 'https://x/Record' } });
     expect(inside.allowed).toBe(true);
+  });
+});
+
+describe('adversarial review of PR #10: nothing comes back up a chain, at any depth', () => {
+  const MB = 'urn:membership:b-in-acme';
+  const ALIAS = 'https://webid.example/b#me';
+  const AGENT = 'https://agent.example/for-b';
+  const held = (holder: string, held: string, kind: 'membership' | 'role') =>
+    ({ holder, kind, held, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' });
+  /** B holds membership MB; B and E hold the role. */
+  const holdings: HoldingResolver = async ({ holder, assignee }) => [
+    ...(holder === B && assignee === MB ? [held(B, MB, 'membership')] : []),
+    ...([B, E].includes(holder) && assignee === ROLE ? [held(holder, ROLE, 'role')] : []),
+  ];
+  const asMember = (actor: string, ids: string[]): AccessRequest => ({
+    context: { actorWebId: actor, projectId: PROJECT, memberships: ids.map((id) => ({ id, role: 'member', scope: { kind: 'project' as const, projectId: PROJECT } })), capabilityActivations: [] },
+    action: 'documents.read', target: { kind: 'project', projectId: PROJECT },
+  });
+  const toC = derived('urn:g:c', rootB, B, C);
+  const backToB = derived('urn:g:c-to-b', toC, C, B, { derivedFrom: { grantId: 'urn:g:c', depth: 2 } });
+
+  it('P1: B→C→B gives B nothing after a plain revocation, and B mints nothing from it', async () => {
+    const decision = await evaluator(stored([revokedB, toC, backToB])).evaluate(request(B));
+    expect(decision.allowed).toBe(false);
+    expect(decision.delegations).toEqual([expect.objectContaining({ grantId: 'urn:g:c-to-b', holds: false, reason: 'self-derived' })]);
+    const minted = derived('urn:g:e', backToB, B, E, { provenance: { grantedBy: B, grantedAt: '2026-08-12T00:00:00.000Z' }, derivedFrom: { grantId: 'urn:g:c-to-b', depth: 3 } });
+    expect((await evaluator(stored([revokedB, toC, backToB, minted])).evaluate(request(E))).allowed).toBe(false);
+  });
+
+  it('P1: put() refuses the round trip back to B', async () => {
+    let now = GRANTED;
+    const repository = new InMemoryPolicyRepository({ clock: () => now });
+    await repository.put(rootB);
+    now = '2026-08-02T00:00:00.000Z';
+    await repository.put(toC);
+    await expect(repository.put(backToB)).rejects.toMatchObject({ code: 'delegation-invalid' });
+  });
+
+  it('P1 positive control: B→C→E survives a plain revocation of B; only B is out', async () => {
+    let now = GRANTED;
+    const repository = new InMemoryPolicyRepository({ clock: () => now });
+    await repository.put(rootB);
+    now = '2026-08-02T00:00:00.000Z';
+    await repository.put(toC);
+    await repository.put(derived('urn:g:c-to-e', toC, C, E, { derivedFrom: { grantId: 'urn:g:c', depth: 2 } }));
+    now = REVOKED;
+    await repository.revokeAsEvent(rootB.id, { revokedBy: OWNER, revokedAt: REVOKED });
+    const decisions = evaluator(repository);
+    expect((await decisions.evaluate(request(B))).allowed).toBe(false);
+    expect((await decisions.evaluate(request(C))).allowed).toBe(true);
+    expect((await decisions.evaluate(request(E))).allowed).toBe(true);
+  });
+
+  const toOwnMembership = derived('urn:g:mb', rootB, B, MB, { assigneeKind: 'membership' });
+
+  it("P2: put() refuses a copy to the delegator's own membership (by the holding records, not by name)", async () => {
+    let now = GRANTED;
+    const repository = new InMemoryPolicyRepository({ clock: () => now, holdings });
+    await repository.put(rootB);
+    now = '2026-08-02T00:00:00.000Z';
+    await expect(repository.put(toOwnMembership)).rejects.toMatchObject({ code: 'delegation-invalid' });
+  });
+
+  it("P2: a stored copy to B's membership holds for nobody, under an alias or for an agent carrying it", async () => {
+    const repository = stored([revokedB, toOwnMembership]);
+    for (const actor of [B, ALIAS, AGENT]) {
+      expect((await evaluator(repository, holdings).evaluate(asMember(actor, [MB]))).allowed).toBe(false);
+    }
+  });
+
+  it("P2: an agent carrying B's membership gets nothing B routed through a role, after B's revocation", async () => {
+    const toRole = derived('urn:g:role', rootB, B, ROLE, { assigneeKind: 'role' });
+    const repository = stored([revokedB, toRole]);
+    const decision = await evaluator(repository, holdings).evaluate(asMember(AGENT, [MB, ROLE]));
+    expect(decision.allowed).toBe(false);
+    expect(decision.delegations).toEqual([expect.objectContaining({ grantId: 'urn:g:role', reason: 'self-derived' })]);
+    // Positive control: another member of the role, with their own membership, keeps it.
+    expect((await evaluator(repository, holdings).evaluate(asMember(E, ['urn:membership:e', ROLE]))).allowed).toBe(true);
+  });
+
+  it('P3: subjectsForTarget drops a self-copy as the per-person view does, and keeps a role grant others hold', async () => {
+    // Written as a 0.3.0 store could hold it: restored without the new write check.
+    const restored = InMemoryPolicyRepository.fromSnapshot({ policyVersion: 1, grants: [rootB, toOwnMembership, derived('urn:g:role', rootB, B, ROLE, { assigneeKind: 'role' })].map(serializeGrant) }, { clock: () => NOW, holdings });
+    const listed = (await subjectsForTarget(restored, { kind: 'project', projectId: PROJECT }, { holdings })).map(({ grant }) => grant.id);
+    expect(listed).not.toContain('urn:g:mb');
+    expect(listed).toContain('urn:g:role');
   });
 });

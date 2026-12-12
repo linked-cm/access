@@ -1,10 +1,10 @@
 ---
-"@linked.cm/access": patch
+"@linked.cm/access": minor
 ---
 
-Close two holes from the 2026-12-12 review.
+Close the holes from the 2026-12-12 reviews. Stricter: see "Upgrading to 0.4.0" in the README.
 
-- A plain revocation now removes the holder's access even when they derived a grant for themselves. A derived grant never counts for the person who derived it (whatever it is assigned to), nobody derives from a grant they derived, and `put()` refuses a derived grant to its own `grantedBy`. Stored ones hold nothing and show as `self-derived` in `delegations`. Grants a holder gave to others still stand.
-- A boundary-limited `prohibit` now denies class-, project- and workspace-wide requests (the condition is unresolved there), instead of letting them through. Resolvers receive the grant's effect as an optional third argument; a boundary-limited `permit` is unchanged.
-- The management views list only grants in force now (validity windows apply), drop what the actor derived, as decisions do, and a workspace's history no longer matches a workspace whose IRI merely starts the same.
-- No role is global: a `role` condition is satisfied only by a membership whose `scope` contains the requested target. A role held in another organization or project no longer satisfies it.
+- A plain revocation removes the holder's access, whatever they derived. A derived grant counts for nobody who already held a link above it, at any depth: a self-copy, a round trip (B→C→B) and a copy to a membership an upstream person holds are void. `put()` refuses them, and nobody derives from what came back to them. The actor is resolved through its WebID, its presented memberships and the holding records, never by comparing names. What a holder gave to others still stands (B→C→E survives).
+- A boundary-limited `prohibit` denies class-, project- and workspace-wide requests (unresolved there). Resolvers receive the grant's effect as an optional third argument; calling the boundary resolver directly on a wide target without it now throws (unresolved).
+- A `role` condition counts only a membership whose `scope` contains the requested target. A membership without a scope no longer counts.
+- The management views apply validity windows and the same chain rule as decisions (`subjectsForTarget` and `effectiveAccessForActor` agree), and a workspace's history no longer matches a workspace whose IRI merely starts the same.
