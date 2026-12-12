@@ -303,3 +303,31 @@ describe('adversarial review of PR #10: nothing comes back up a chain, at any de
     expect(listed).toContain('urn:g:role');
   });
 });
+
+describe('re-check at 6280b4b: a co-member of a group above keeps a personal delegation', () => {
+  const G2 = 'https://create.now/data/workspace/acme/group/g2';
+  const groupRoot = base({ id: 'urn:g:group', assignee: G2, assigneeKind: 'group' });
+  const revokedGroup = { ...groupRoot, revocation: { revokedBy: OWNER, revokedAt: REVOKED } };
+  const toE = derived('urn:g:b-to-e', groupRoot, B, E);
+  const inGroup: HoldingResolver = async ({ holder, assignee }) => [B, E].includes(holder) && assignee === G2
+    ? [{ holder, kind: 'group', held: G2, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' }]
+    : [];
+  const asE = (ids: string[]): AccessRequest => ({
+    context: { actorWebId: E, projectId: PROJECT, memberships: ids.map((id) => ({ id, role: 'member', scope: { kind: 'project' as const, projectId: PROJECT } })), capabilityActivations: [] },
+    action: 'documents.read', target: { kind: 'project', projectId: PROJECT },
+  });
+
+  it('E keeps what B gave E personally after the group grant is revoked, whether or not the host presents the group', async () => {
+    const repository = stored([revokedGroup, toE]);
+    expect((await evaluator(repository, inGroup).evaluate(asE([G2]))).allowed).toBe(true);
+    expect((await evaluator(repository, inGroup).evaluate(asE([]))).allowed).toBe(true);
+  });
+
+  it('positive control: B, who derived it, gets nothing from a copy back to B, presenting the group or not', async () => {
+    const toB = derived('urn:g:e-to-b', toE, E, B, { derivedFrom: { grantId: 'urn:g:b-to-e', depth: 2 } });
+    const repository = stored([revokedGroup, toE, toB]);
+    const asB = (ids: string[]) => ({ ...asE(ids), context: { ...asE(ids).context, actorWebId: B } });
+    expect((await evaluator(repository, inGroup).evaluate(asB([G2]))).allowed).toBe(false);
+    expect((await evaluator(repository, inGroup).evaluate(asB([]))).allowed).toBe(false);
+  });
+});

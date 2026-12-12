@@ -339,41 +339,51 @@ describe('the whole chain is checked', () => {
 describe('cost', () => {
   const LENGTH = 200;
   const bounds = { delegable: true, attenuation: { actions: ['documents.read' as const], maxDepth: 1000 } };
-  // A different holder at every level, each handing it on to the next. One evaluation by an observer
-  // who presents every holder's id sees all 200 grants as candidates.
-  const assigneeAt = (level: number) => holder(`p${level}`);
+  // A chain of membership grants: person p<i> holds membership m<i>, and hands the grant on to m<i+1>.
+  // Every link needs the holding records (who held the parent; does anyone above hold the membership).
+  const person = (level: number) => holder(`p${level}`);
+  const membership = (level: number) => `urn:membership:m${level}`;
   const deep = Array.from({ length: LENGTH }, (_, level) =>
     grant(`l${level}`, level > 0 ? `l${level - 1}` : undefined, level, {
       delegation: bounds,
-      assignee: assigneeAt(level),
-      provenance: { grantedBy: level > 0 ? assigneeAt(level - 1) : OWNER, grantedAt: '2026-08-01T00:00:00.000Z' },
+      assignee: membership(level),
+      assigneeKind: 'membership',
+      provenance: { grantedBy: level > 0 ? person(level - 1) : OWNER, grantedAt: '2026-08-01T00:00:00.000Z' },
     }));
-  const both = Array.from({ length: LENGTH }, (_, level) => assigneeAt(level)).map((membership) => ({ id: membership, role: 'member', scope: { kind: 'project' as const, projectId: PROJECT } }));
 
-  /** Counts the store reads by id. */
+  /** Counts the store reads by id and the holding-resolver calls. */
   function counted() {
     const repository = stored(deep);
     let reads = 0;
+    let holdingCalls = 0;
     const grantById = repository.grantById.bind(repository);
     repository.grantById = async (grantId: string) => { reads += 1; return grantById(grantId); };
-    return { repository, reads: () => reads };
+    const holdings: HoldingResolver = async ({ holder: who, assignee }) => {
+      holdingCalls += 1;
+      const level = Number(assignee.slice('urn:membership:m'.length));
+      return who === person(level)
+        ? [{ holder: who, kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' } as Holding]
+        : [];
+    };
+    return { repository, holdings, reads: () => reads, holdingCalls: () => holdingCalls };
   }
 
-  it(`one evaluation over a ${LENGTH}-link chain reads each grant at most once`, async () => {
-    const { repository, reads } = counted();
-    const decision = await new AccessEvaluator(repository, {}, () => NOW).evaluate(readRequest('observer', both));
+  it(`one evaluation at the end of a ${LENGTH}-link chain reads each grant once and asks for holdings linearly`, async () => {
+    const { repository, holdings, reads, holdingCalls } = counted();
+    const last = LENGTH - 1;
+    const asLast = [{ id: membership(last), role: 'member', scope: { kind: 'project' as const, projectId: PROJECT } }];
+    const decision = await new AccessEvaluator(repository, {}, () => NOW, { holdings }).evaluate(readRequest(`p${last}`, asLast));
     expect(decision.allowed).toBe(true);
-    // The observer holds the root, so nothing below it counts for them too; every link is still judged.
-    expect(decision.matchedGrantIds).toEqual([id('l0')]);
-    expect(decision.delegations).toHaveLength(LENGTH - 1);
-    expect(decision.delegations?.every(({ reason }) => reason === 'self-derived')).toBe(true);
+    expect(decision.matchedGrantIds).toEqual([id(`l${last}`)]);
     expect(reads()).toBeLessThanOrEqual(LENGTH);
+    expect(holdingCalls()).toBeLessThanOrEqual(2 * LENGTH);
   });
 
-  it(`one subjectsForTarget call over a ${LENGTH}-link chain reads each grant at most once`, async () => {
-    const { repository, reads } = counted();
-    expect(await subjectsForTarget(repository, { kind: 'project', projectId: PROJECT })).toHaveLength(LENGTH);
+  it(`one subjectsForTarget call over a ${LENGTH}-link chain lists all ${LENGTH}, reads each grant once and asks for holdings linearly`, async () => {
+    const { repository, holdings, reads, holdingCalls } = counted();
+    expect(await subjectsForTarget(repository, { kind: 'project', projectId: PROJECT }, { holdings })).toHaveLength(LENGTH);
     expect(reads()).toBeLessThanOrEqual(LENGTH);
+    expect(holdingCalls()).toBeLessThanOrEqual(2 * LENGTH);
   });
 });
 

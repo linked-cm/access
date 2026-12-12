@@ -51,7 +51,8 @@ along the whole chain, at every evaluation and when it is written:
   `grantedBy` of any link, at any depth. So a copy B gives themselves, a grant back round a chain (B→C→B), and a
   grant to a membership one of them holds (by the holding records) are void, and nobody derives from a grant
   they derived or got back. The decision resolves the actor through the identities it already uses: the
-  actor's WebID, the ids in `context.memberships`, and, for a grant reached through one of those ids, whether
+  actor's WebID, a presented membership that held a link above (a membership has one holder; a group or role
+  above is shared, so presenting one never makes the actor upstream, and a co-member keeps a personal delegation), and, for a grant reached through one of those ids, whether
   an upstream person holds a presented membership (an agent carrying B's membership acts as B; this needs the
   holding resolver, and fails closed without one). `put()` refuses such grants (`delegation-invalid`); stored
   ones hold nothing (`self-derived` in `delegations`). What a holder gave to others stands: B→C→E keeps C and
