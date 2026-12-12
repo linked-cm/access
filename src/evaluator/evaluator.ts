@@ -203,7 +203,11 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
   private async evaluateCondition(condition: AccessCondition, request: AccessRequest, subject: ConditionSubject): Promise<ConditionOutcome> {
     switch (condition.kind) {
       case 'role': {
-        const roles = new Set(request.context.memberships.map(({ role }) => role));
+        // No role is global: only a membership in the entity the request is about counts (its scope
+        // contains the requested target). An admin elsewhere is nothing here.
+        const roles = new Set(request.context.memberships
+          .filter((membership) => Boolean(membership?.scope) && selectorContains(membership.scope, request.target))
+          .map(({ role }) => role));
         // Role hierarchy: owner ⊇ admin ⊇ member ⊇ viewer.
         const order = ['viewer', 'member', 'admin', 'owner'];
         const required = order.indexOf(condition.role);

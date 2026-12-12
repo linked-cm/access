@@ -121,6 +121,10 @@ package cannot tell a WebID from another IRI. **Decision records are server-side
 and the reasons access failed (`delegations`, `unresolvedConditions`), so do not return them to clients
 unfiltered.
 
+**No role is global.** A `role` condition counts only a membership in `context.memberships` whose `scope`
+contains the requested target: an admin of one organization or project is nothing in another. Give each
+membership the scope of the entity it is in.
+
 Roles and posts are targeted with the `instance` selector: `projectId` is the app's project and `instanceIri` is
 the per-organization role or post IRI. Never target a role node shared across organizations.
 

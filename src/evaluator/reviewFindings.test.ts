@@ -4,6 +4,8 @@
  * A1: a holder who derives a copy of their grant to themselves (directly, or through a role they are
  * in) kept full access, and kept minting, after a plain revocation of their grant.
  * A3: a boundary-conditioned prohibit did not apply to class- or project-wide reads.
+ * Owner rule (2026-12-12), A4: no role is global — a `role` condition counts only a membership whose
+ * scope contains the requested target.
  * A5: the management views listed expired and not-yet-valid grants, and a workspace by bare prefix.
  */
 import { describe, expect, it } from '@jest/globals';
@@ -189,5 +191,29 @@ describe('A5: the management views agree with enforcement', () => {
     // Positive control: the project's own grants, the containing workspace, and ended ones stay in the history.
     const history = await grantHistoryForProject(repository, PROJECT);
     expect(history.map(({ id }) => id).sort()).toEqual(['urn:g:acme', 'urn:g:expired', 'urn:g:later', 'urn:g:live']);
+  });
+});
+
+describe('no role is global: a role in entity X gives nothing on entity Y (A4)', () => {
+  const X = 'https://create.now/data/workspace/heal-the-bay/project/main';
+  const Y = 'https://create.now/data/workspace/other-org/project/main';
+  // A grant a host gives every member, narrowed to admins by a role condition.
+  const adminsOnly = (projectId: string) => base({ id: `urn:g:admins:${projectId}`, assignee: C, delegation: undefined, target: { kind: 'project', projectId }, conditions: [{ kind: 'role', role: 'admin' }] });
+  const adminOfX = { id: 'urn:membership:c-x', role: 'admin', scope: { kind: 'project' as const, projectId: X } };
+  const asAdminOfX = (projectId: string): AccessRequest => ({
+    context: { actorWebId: C, projectId, memberships: [adminOfX], capabilityActivations: [] },
+    action: 'documents.read', target: { kind: 'project', projectId },
+  });
+  const decide = (target: string) => new AccessEvaluator(stored([adminsOnly(X), adminsOnly(Y)]), {}, () => NOW).evaluate(asAdminOfX(target));
+
+  it('an admin of X is not an admin of Y', async () => {
+    expect((await decide(Y)).allowed).toBe(false);
+  });
+
+  it('positive control: the admin of X keeps it on X, and inside X', async () => {
+    expect((await decide(X)).allowed).toBe(true);
+    const inside = await new AccessEvaluator(stored([adminsOnly(X)]), {}, () => NOW)
+      .evaluate({ ...asAdminOfX(X), target: { kind: 'class', projectId: X, classIri: 'https://x/Record' } });
+    expect(inside.allowed).toBe(true);
   });
 });
