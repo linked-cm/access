@@ -46,6 +46,17 @@ along the whole chain, at every evaluation and when it is written:
   position, the grants it gave before that keep working. One that was already delegable then keeps its own
   delegation right, within its own record, and can still grant onward. An ended grant mints nothing: a grant derived
   after the parent ended never holds, and `put()` refuses one by the repository's clock.
+- **Nothing comes back up a chain (owner to confirm).** Revoking a holder's grant removes the holder's access.
+  A derived grant counts for nobody who already held a link above it: an ancestor's assignee, or the
+  `grantedBy` of any link, at any depth. So a copy B gives themselves, a grant back round a chain (B→C→B), and a
+  grant to a membership one of them holds (by the holding records) are void, and nobody derives from a grant
+  they derived or got back. The decision resolves the actor through the identities it already uses: the
+  actor's WebID, a presented membership that held a link above (a membership has one holder; a group or role
+  above is shared, so presenting one never makes the actor upstream, and a co-member keeps a personal delegation), and, for a grant reached through one of those ids, whether
+  an upstream person holds a presented membership (an agent carrying B's membership acts as B; this needs the
+  holding resolver, and fails closed without one). `put()` refuses such grants (`delegation-invalid`); stored
+  ones hold nothing (`self-derived` in `delegations`). What a holder gave to others stands: B→C→E keeps C and
+  E after B's plain revocation. Hosts must give each person one WebID: aliases are not resolved by name.
 - **`includeDelegated` cascades.** `revokeGrantAsEvent(repo, id, { revokedBy, revokedAt, includeDelegated: true })`
   voids every grant below, at any depth. Use it for compromise or misuse.
 - **Fixed once written.** A grant's `assignee`, `assigneeKind`, `provenance.grantedBy`,
@@ -68,6 +79,28 @@ along the whole chain, at every evaluation and when it is written:
   it in `unresolvedConditions`; a `permit` in that state grants nothing. "Cannot be checked" means no resolver,
   one that throws, or one that answers anything but `true` or `false` (`undefined`, `"no"`, `1`, …). A grant
   with a condition that is known to fail is simply out, and is not listed.
+- **Resolvers are told the grant's effect.** A resolver receives `(config, request, { effect })`. The boundary
+  resolver uses it for a class-, project- or workspace-wide request, where some records may sit inside the
+  boundary and some outside: a boundary-limited `permit` is not satisfied (it never widens into a blanket
+  one), and a boundary-limited `prohibit` is unresolved, so it denies.
+
+## Upgrading to 0.4.0
+
+0.4.0 is stricter. Check these before taking it:
+
+- **Self-derived and round-trip grants stop working.** Stored grants that route access back to someone above
+  them in their chain (above) hold nothing, and `put()` refuses new ones.
+- **A derived grant to a membership needs the holding resolver**, to tell whether someone above holds that
+  membership; without one it fails closed (`no-holding-resolver`). So does a derived grant an actor reaches
+  through a presented membership or role id.
+- **`role` conditions need scoped memberships.** A membership without `scope`, or whose scope does not contain
+  the requested target, no longer satisfies a `role` condition.
+- **Boundary prohibits deny wide requests.** A boundary-limited `prohibit` is unresolved, so it denies, on any
+  class, property, capability, project or workspace request it covers, also where no record inside the
+  boundary is involved. Scope such a prohibit to the boundary's own class.
+- **Calling the boundary resolver directly** on a non-instance target without the third argument
+  (`{ effect }`) now throws (unresolved) instead of returning `false`. Pass `{ effect: 'permit' }` for the
+  old answer.
 
 ## Upgrading to 0.3.0
 
@@ -110,6 +143,10 @@ Never hand the injected clock to code that serves requests.
 package cannot tell a WebID from another IRI. **Decision records are server-side**: they name grants, holders
 and the reasons access failed (`delegations`, `unresolvedConditions`), so do not return them to clients
 unfiltered.
+
+**No role is global.** A `role` condition counts only a membership in `context.memberships` whose `scope`
+contains the requested target: an admin of one organization or project is nothing in another. Give each
+membership the scope of the entity it is in.
 
 Roles and posts are targeted with the `instance` selector: `projectId` is the app's project and `instanceIri` is
 the per-organization role or post IRI. Never target a role node shared across organizations.
