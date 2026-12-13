@@ -82,7 +82,9 @@ along the whole chain, at every evaluation and when it is written:
 - **Resolvers are told the grant's effect.** A resolver receives `(config, request, { effect })`. The boundary
   resolver uses it for a class-, project- or workspace-wide request, where some records may sit inside the
   boundary and some outside: a boundary-limited `permit` is not satisfied (it never widens into a blanket
-  one), and a boundary-limited `prohibit` is unresolved, so it denies.
+  one), and a boundary-limited `prohibit` is unresolved, so it denies fail-closed unless the host's
+  `ContainmentOracle` implements `mayOverlap(boundaryIri, target, via?)` and returns `false` to prove the
+  target is disjoint from the boundary.
 
 ## Upgrading to 0.4.0
 
@@ -95,9 +97,11 @@ along the whole chain, at every evaluation and when it is written:
   through a presented membership or role id.
 - **`role` conditions need scoped memberships.** A membership without `scope`, or whose scope does not contain
   the requested target, no longer satisfies a `role` condition.
-- **Boundary prohibits deny wide requests.** A boundary-limited `prohibit` is unresolved, so it denies, on any
-  class, property, capability, project or workspace request it covers, also where no record inside the
-  boundary is involved. Scope such a prohibit to the boundary's own class.
+- **Boundary prohibits deny wide requests by default.** A boundary-limited `prohibit` stays strict fail-closed
+  on any class, property, capability, project or workspace request it covers, also where no record inside the
+  boundary is involved. Scope such a prohibit to the boundary's own class, or implement the optional
+  `ContainmentOracle.mayOverlap(boundaryIri, target, via?)` hook returning `false` when a non-instance target
+  is proven disjoint so unrelated reads proceed.
 - **Calling the boundary resolver directly** on a non-instance target without the third argument
   (`{ effect }`) now throws (unresolved) instead of returning `false`. Pass `{ effect: 'permit' }` for the
   old answer.
