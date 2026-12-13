@@ -1,5 +1,15 @@
 # @linked.cm/access
 
+## 0.5.0
+
+### Minor Changes
+
+- [#12](https://github.com/linked-cm/access/pull/12) [`58397eb`](https://github.com/linked-cm/access/commit/58397eb1f8959a02301197aee8a81af4eedb2436) Thanks [@carlenmy](https://github.com/carlenmy)! - Security review fixes and optional boundary overlap oracle:
+  
+  - **Upstream self-derivation:** Prevent unrelated memberships from triggering false upstream blocks when no `HoldingResolver` is configured, while closing the legacy `assigneeKind: undefined` membership self-derived bypass and checking `membershipHeldBy` at both `at` and `grantedAt`.
+  - **Optional `ContainmentOracle.mayOverlap`:** Keep boundary-limited `prohibit` grants strict fail-closed by default on non-instance requests, while allowing hosts to provide `mayOverlap(boundaryIri, target, via?)` returning `false` for proven-disjoint targets.
+  - **Role condition & cache key:** Fail closed on unrecognized role names (fixing `-1 >= -1` rank comparison) and include non-empty canonicalized memberships in `decisionCacheKey`.
+
 ## 0.4.0
 
 ### Minor Changes
