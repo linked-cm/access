@@ -14,7 +14,7 @@
  * back it with a map. An oracle failure THROWS through, so the evaluator
  * records the condition as UNRESOLVED — which never permits (fail-closed).
  */
-import type { AccessRequest } from '../contracts/access.js';
+import type { AccessRequest, AccessSelector } from '../contracts/access.js';
 import type { ConditionResolver } from '../evaluator/evaluator.js';
 
 export interface ContainmentOracle {
@@ -24,6 +24,12 @@ export interface ContainmentOracle {
    * an oracle that cannot answer must THROW, never guess.
    */
   contains(boundaryIri: string, instanceIri: string, via?: string[]): Promise<boolean>;
+  /**
+   * Optional strict pre-check for non-instance targets (e.g. a class-wide read):
+   * return `false` ONLY when proven that no record in `target` can sit inside `boundaryIri`.
+   * Returning `true`, throwing, or omitting this keeps non-instance targets denied fail-closed.
+   */
+  mayOverlap?(boundaryIri: string, target: AccessSelector, via?: string[]): Promise<boolean>;
 }
 
 export interface BoundaryConditionConfig {
@@ -60,10 +66,13 @@ export function createBoundaryResolver(oracle: ContainmentOracle): ConditionReso
     const instanceIri = targetInstanceIri(request);
     if (!instanceIri) {
       // A boundary-scoped PERMIT does not cover a class- or project-wide request: not satisfied, so it
-      // never widens into a blanket one. A boundary-scoped PROHIBIT cannot be lifted that way: some of
-      // the records asked for may sit inside the boundary, so the condition is unresolved and the deny
-      // stands (fail closed). Without a subject (a direct call), it is unresolved too.
+      // never widens into a blanket one. A boundary-scoped PROHIBIT denies fail-closed unless the host
+      // oracle affirmatively proves (`mayOverlap === false`) that the requested target is disjoint.
       if (subject?.effect === 'permit') return false;
+      if (typeof oracle.mayOverlap === 'function') {
+        const overlaps = await oracle.mayOverlap(parsed.within, request.target, parsed.via);
+        if (overlaps === false) return false;
+      }
       throw new Error('[access] a boundary condition cannot be answered for a non-instance target unless the grant is a permit');
     }
     return oracle.contains(parsed.within, instanceIri, parsed.via);

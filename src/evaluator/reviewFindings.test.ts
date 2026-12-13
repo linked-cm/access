@@ -331,3 +331,118 @@ describe('re-check at 6280b4b: a co-member of a group above keeps a personal del
     expect((await evaluator(repository, inGroup).evaluate(asB([]))).allowed).toBe(false);
   });
 });
+
+describe('2026-12-13 review regressions (A1-A4)', () => {
+  const G_VOLS = 'https://create.now/data/workspace/acme/group/volunteers';
+  const OTHER_M = 'urn:membership:carol-other';
+  const SECRET_FOLDER = 'https://x/folder/secret';
+  const SECRET_CLASS = 'https://x/SecretNote';
+  const PUBLIC_CLASS = 'https://x/PublicEvent';
+
+  it('A1: legitimate person->group delegate with >1 membership is allowed without a holding resolver', async () => {
+    const toVols = derived('urn:g:vols', rootB, B, G_VOLS, { assigneeKind: 'group' });
+    const req: AccessRequest = {
+      context: {
+        actorWebId: C,
+        projectId: PROJECT,
+        memberships: [
+          { id: G_VOLS, role: 'member', scope: { kind: 'project', projectId: PROJECT } },
+          { id: OTHER_M, role: 'member', scope: { kind: 'project', projectId: PROJECT } },
+        ],
+        capabilityActivations: [],
+      },
+      action: 'documents.read',
+      target: { kind: 'instance', projectId: PROJECT, instanceIri: 'urn:inst:1' },
+    };
+    const decision = await evaluator(stored([rootB, toVols])).evaluate(req);
+    expect(decision.allowed).toBe(true);
+  });
+
+  it('A2: legacy derived grant (no assigneeKind) to grantor membership is blocked for agents carrying it', async () => {
+    const MB = 'urn:membership:b-legacy';
+    const AGENT = 'https://agent.example/bot';
+    const legacyToMb = derived('urn:g:legacy-mb', rootB, B, MB, { assigneeKind: undefined });
+    const holdings: HoldingResolver = async ({ holder, assignee }) => holder === B && assignee === MB
+      ? [{ holder: B, kind: 'membership', held: MB, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' }]
+      : [];
+    const req: AccessRequest = {
+      context: {
+        actorWebId: AGENT,
+        projectId: PROJECT,
+        memberships: [{ id: MB, role: 'member', scope: { kind: 'project', projectId: PROJECT } }],
+        capabilityActivations: [],
+      },
+      action: 'documents.read',
+      target: { kind: 'instance', projectId: PROJECT, instanceIri: 'urn:inst:1' },
+    };
+    const decision = await evaluator(stored([rootB, legacyToMb]), holdings).evaluate(req);
+    expect(decision.allowed).toBe(false);
+    expect(decision.delegations).toEqual([expect.objectContaining({ grantId: 'urn:g:legacy-mb', reason: 'self-derived' })]);
+  });
+
+  it('A2b: typed membership self-derived check also catches membership held at grantedAt even after expiry', async () => {
+    const MB = 'urn:membership:b-expired';
+    const toMb = derived('urn:g:mb-exp', rootB, B, MB, { assigneeKind: 'membership' });
+    const holdings: HoldingResolver = async ({ holder, assignee }) => holder === B && assignee === MB
+      ? [{ holder: B, kind: 'membership', held: MB, interval: { from: '2026-07-01T00:00:00.000Z', until: '2026-08-10T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' }]
+      : [];
+    const req: AccessRequest = {
+      context: {
+        actorWebId: C,
+        projectId: PROJECT,
+        memberships: [{ id: MB, role: 'member', scope: { kind: 'project', projectId: PROJECT } }],
+        capabilityActivations: [],
+      },
+      action: 'documents.read',
+      target: { kind: 'instance', projectId: PROJECT, instanceIri: 'urn:inst:1' },
+    };
+    const decision = await evaluator(stored([rootB, toMb]), holdings).evaluate(req);
+    expect(decision.allowed).toBe(false);
+    expect(decision.delegations).toEqual([expect.objectContaining({ grantId: 'urn:g:mb-exp', reason: 'self-derived' })]);
+  });
+
+  it('A3: unknown role condition never fails open for viewer or unrecognized membership roles', async () => {
+    const unknownRoleGrant = base({
+      id: 'urn:g:unknown-role',
+      assignee: C,
+      delegation: undefined,
+      conditions: [{ kind: 'role', role: 'manager' as never }],
+    });
+    for (const role of ['viewer', 'member', 'admin', 'owner', 'banned']) {
+      const req: AccessRequest = {
+        context: {
+          actorWebId: C,
+          projectId: PROJECT,
+          memberships: [{ id: 'm1', role, scope: { kind: 'project', projectId: PROJECT } }],
+          capabilityActivations: [],
+        },
+        action: 'documents.read',
+        target: { kind: 'instance', projectId: PROJECT, instanceIri: 'urn:inst:1' },
+      };
+      expect((await evaluator(stored([unknownRoleGrant])).evaluate(req)).allowed).toBe(false);
+    }
+  });
+
+  it('A4: boundary prohibit lets proven-disjoint classes pass via mayOverlap while strictly blocking overlapping or unknown classes', async () => {
+    const permit = base({ id: 'urn:g:permit', assignee: C, delegation: undefined });
+    const deny = base({
+      id: 'urn:g:deny',
+      effect: 'prohibit',
+      assignee: C,
+      delegation: undefined,
+      conditions: [{ kind: 'resolver', resolver: 'boundary', config: { within: SECRET_FOLDER } }],
+    });
+    const resolvers = {
+      boundary: createBoundaryResolver({
+        contains: async (_root, instance) => instance === 'https://x/r/secret-1',
+        mayOverlap: async (root, target) => root === SECRET_FOLDER && !(target.kind === 'class' && target.classIri === PUBLIC_CLASS),
+      }),
+    };
+    const decide = (target: AccessRequest['target']) =>
+      new AccessEvaluator(stored([permit, deny]), resolvers, () => NOW).evaluate(request(C, target));
+
+    expect((await decide({ kind: 'class', projectId: PROJECT, classIri: PUBLIC_CLASS })).allowed).toBe(true);
+    expect((await decide({ kind: 'class', projectId: PROJECT, classIri: SECRET_CLASS })).allowed).toBe(false);
+    expect((await decide({ kind: 'project', projectId: PROJECT })).allowed).toBe(false);
+  });
+});

@@ -94,6 +94,19 @@ describe('decision & cache contract', () => {
       target: { kind: 'project', projectId: 'urn:project:1' },
     }, 7);
     expect(key).toBe('https://webid.email/id/u1|documents.read|project:urn:project:1|7');
+
+    const orgA = decisionCacheKey({
+      context: { actorWebId: 'https://webid.email/id/u1', memberships: [{ id: 'm1', role: 'admin', scope: { kind: 'project', projectId: 'urn:project:a' } }], capabilityActivations: [] },
+      action: 'documents.read',
+      target: { kind: 'project', projectId: 'urn:project:1' },
+    }, 7);
+    const orgB = decisionCacheKey({
+      context: { actorWebId: 'https://webid.email/id/u1', memberships: [{ id: 'm2', role: 'viewer', scope: { kind: 'project', projectId: 'urn:project:b' } }], capabilityActivations: [] },
+      action: 'documents.read',
+      target: { kind: 'project', projectId: 'urn:project:1' },
+    }, 7);
+    expect(orgA).not.toBe(orgB);
+    expect(orgA).not.toBe(key);
   });
 
   it('cache expiry is the earliest future validity bound', () => {

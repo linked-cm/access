@@ -152,7 +152,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       // never for anyone who already held a link above it (see `DelegationChecker.isUpstream`).
       let delegation: DelegationVerdict = checked;
       if (grant.derivedFrom && checked.holds) {
-        const upstream = await delegations.isUpstream(checked, request.context.actorWebId, membershipIds, grant.assignee);
+        const upstream = await delegations.isUpstream(checked, request.context.actorWebId, membershipIds, grant.assignee, grant.assigneeKind);
         if (upstream !== false) delegation = { ...checked, holds: false, reason: upstream === true ? 'self-derived' : upstream };
       }
       if (grant.derivedFrom) {
@@ -210,10 +210,16 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
         const roles = new Set(request.context.memberships
           .filter((membership) => Boolean(membership?.scope) && selectorContains(membership.scope, request.target))
           .map(({ role }) => role));
-        // Role hierarchy: owner ⊇ admin ⊇ member ⊇ viewer.
+        // Role hierarchy: owner ⊇ admin ⊇ member ⊇ viewer. Unknown roles never match (fail closed).
         const order = ['viewer', 'member', 'admin', 'owner'];
         const required = order.indexOf(condition.role);
-        return { satisfied: [...roles].some((role) => order.indexOf(role) >= required) };
+        if (required < 0) return { satisfied: false };
+        return {
+          satisfied: [...roles].some((role) => {
+            const rank = order.indexOf(role);
+            return rank >= 0 && rank >= required;
+          }),
+        };
       }
       case 'scope':
         // Subject-data restriction composition: the grant applies only where its
@@ -446,7 +452,8 @@ function linkState(
   const { upstream, persons, memberships } = upstreamOf(grant, parent, above);
   if (above.upstream.includes(grant.provenance.grantedBy) || upstream.includes(grant.assignee)) return broken('self-derived', above.selfAssigned, above.legacy);
   if (grant.assigneeKind === 'membership') {
-    const held = membershipHeldBy(persons, grant.assignee, at, holdings);
+    let held = membershipHeldBy(persons, grant.assignee, at, holdings);
+    if (held === false) held = membershipHeldBy(persons, grant.assignee, grant.provenance.grantedAt, holdings);
     if (held === true) return broken('self-derived', above.selfAssigned, above.legacy);
     if (held !== false) return broken(held, above.selfAssigned, above.legacy);
   }
@@ -614,7 +621,13 @@ export class DelegationChecker {
    * not the actor's WebID): a grant addressed to the actor's own WebID is theirs. When it runs with
    * no holding resolver, it cannot be told: the failure is returned, and the grant does not count.
    */
-  async isUpstream(verdict: DelegationVerdict, actorWebId: string, membershipIds: readonly string[], assignee?: string): Promise<boolean | 'no-holding-resolver' | 'holding-resolver-failed'> {
+  async isUpstream(
+    verdict: DelegationVerdict,
+    actorWebId: string,
+    membershipIds: readonly string[],
+    assignee?: string,
+    assigneeKind?: AssigneeKind,
+  ): Promise<boolean | 'no-holding-resolver' | 'holding-resolver-failed'> {
     // Only people and memberships identify the actor. A group or role above is shared with others:
     // presenting it says nothing about who the actor is.
     const persons = verdict.upstreamPersons ?? [];
@@ -622,8 +635,13 @@ export class DelegationChecker {
     if (persons.includes(actorWebId) || membershipIds.some((id) => memberships.has(id))) return true;
     if (assignee === actorWebId) return false;
     for (const membership of membershipIds) {
-      // The grant's own membership was judged along its chain already.
-      if (membership === assignee) continue;
+      // A typed grant's own assignee was either already checked as a membership along its chain
+      // (`assigneeKind === 'membership'`) or is a shared group/role/post (`assigneeKind !== undefined`).
+      // Only a legacy grant (`assigneeKind === undefined`) could target an unchecked membership.
+      if (membership === assignee && assigneeKind !== undefined) continue;
+      // When no holding resolver is configured, unrelated memberships alongside a grant that needed no
+      // holdings cannot be checked for impersonation and should not break valid delegations.
+      if (!this.holdings && !(assigneeKind === undefined && membership === assignee)) continue;
       if (!this.membershipHolder.has(membership)) for (const person of persons) await this.loadHolding(person, membership, 'membership');
       const held = membershipHeldBy(persons, membership, this.at, this.holdingLookup);
       if (held !== false) return held;

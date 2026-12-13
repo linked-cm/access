@@ -38,7 +38,7 @@ async function liveGrants(
     const verdict = await delegations.check(grant);
     if (!verdict.holds) continue;
     // As in a decision: a grant never counts for anyone who held a link above it.
-    if (actor && grant.derivedFrom && (await delegations.isUpstream(verdict, actor.actorWebId, actor.membershipIds, grant.assignee)) !== false) continue;
+    if (actor && grant.derivedFrom && (await delegations.isUpstream(verdict, actor.actorWebId, actor.membershipIds, grant.assignee, grant.assigneeKind)) !== false) continue;
     live.push(grant);
   }
   return live;

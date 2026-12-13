@@ -358,7 +358,13 @@ export interface AuthorizationEvaluationService {
  * at once; grant validity windows additionally bound each entry's TTL.
  */
 export function decisionCacheKey(request: AccessRequest, policyVersion: number): string {
-  return [request.context.actorWebId, request.action, canonicalSelector(request.target), policyVersion].join('|');
+  const base = [request.context.actorWebId, request.action, canonicalSelector(request.target), policyVersion].join('|');
+  if (request.context.memberships.length === 0) return base;
+  const memberships = request.context.memberships
+    .map((m) => `${m.id}:${m.role}:${canonicalSelector(m.scope)}`)
+    .sort()
+    .join(',');
+  return `${base}|${memberships}`;
 }
 
 /**
