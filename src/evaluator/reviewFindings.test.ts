@@ -9,9 +9,11 @@
  * A5: the management views listed expired and not-yet-valid grants, and a workspace by bare prefix.
  */
 import { describe, expect, it } from '@jest/globals';
+import { InMemoryDataset } from '@_linked/core/memory/InMemoryDataset';
 import { type AccessGrant, type AccessRequest, type Holding, serializeGrant } from '../contracts/access.js';
 import { effectiveAccessForActor, grantHistoryForProject, subjectsForTarget } from '../queries/effectiveAccess.js';
 import { createBoundaryResolver } from '../resolvers/boundary.js';
+import { LinkedPolicyRepository } from '../repository/linkedPolicyRepository.js';
 import { AccessEvaluator, DelegationChecker, type HoldingResolver } from './evaluator.js';
 import { GrantWriteError, InMemoryPolicyRepository, type PolicyRepository } from './policyRepository.js';
 
@@ -635,6 +637,149 @@ describe('2026-12-15 adversarial regressions: sound self-derived detection acros
       const decision = await evaluator(stored([rootB, legacyExpired]), holdings).evaluate(asActor(AGENT, [MB]));
       expect(decision.allowed).toBe(false);
       expect(decision.delegations[0]).toMatchObject({ holds: false, reason: 'self-derived' });
+    }
+  });
+
+  it('Re-review P1 #1: malformed upstream selfAssigned fails closed as self-derived while grant-side holderCheck still rejects as not-holder', async () => {
+    const malformedRecord: Holding = {
+      holder: B,
+      kind: 'membership',
+      held: MB,
+      interval: { from: '2026-07-01T00:00:00.000Z' },
+      selfAssigned: undefined as unknown as boolean,
+      issuedBy: OWNER,
+      issuedAt: '2026-07-01T00:00:00.000Z',
+    };
+    const toRole = derived('urn:g:to-role-malformed', revokedB, B, ROLE, { assigneeKind: 'role' });
+    const toOwnMb = derived('urn:g:to-own-mb-malformed', revokedB, B, MB, { assigneeKind: 'membership' });
+    const rootMb = base({ id: 'urn:g:root-mb', assignee: MB, assigneeKind: 'membership' });
+    const childFromRootMb = derived('urn:g:child-from-mb', rootMb, B, C, { assigneeKind: 'person' });
+
+    for (const [, holdings] of makeHoldingsVariants([malformedRecord])) {
+      // Upstream deny-side checks must still catch B holding MB even with undefined selfAssigned
+      const roleDecision = await evaluator(stored([revokedB, toRole]), holdings).evaluate(asActor(AGENT, [MB, ROLE]));
+      expect(roleDecision.allowed).toBe(false);
+      expect(roleDecision.delegations[0]).toMatchObject({ holds: false, reason: 'self-derived' });
+
+      const mbDecision = await evaluator(stored([revokedB, toOwnMb]), holdings).evaluate(asActor(AGENT, [MB]));
+      expect(mbDecision.allowed).toBe(false);
+      expect(mbDecision.delegations[0]).toMatchObject({ holds: false, reason: 'self-derived' });
+
+      let nowTime = GRANTED;
+      const memRepo = new InMemoryPolicyRepository({ clock: () => nowTime, holdings });
+      await memRepo.put(base({ id: rootB.id }));
+      nowTime = '2026-08-02T00:00:00.000Z';
+      await expect(memRepo.put(toOwnMb)).rejects.toMatchObject({ code: 'delegation-invalid' });
+
+      let linkedTime = GRANTED;
+      const linkedRepo = new LinkedPolicyRepository(new InMemoryDataset(), {
+        clock: () => linkedTime,
+        holdings,
+      });
+      await linkedRepo.put(base({ id: rootB.id }));
+      linkedTime = '2026-08-02T00:00:00.000Z';
+      await expect(linkedRepo.put(toOwnMb)).rejects.toMatchObject({ code: 'delegation-invalid' });
+
+      // Paired positive/grant-side control: holderCheck still rejects malformed selfAssigned as not-holder
+      const grantSide = await evaluator(stored([rootMb, childFromRootMb]), holdings).evaluate(request(C));
+      expect(grantSide.allowed).toBe(false);
+      expect(grantSide.delegations[0]).toMatchObject({ holds: false, reason: 'not-holder' });
+    }
+  });
+
+  it('Re-review P1 #2: non-array returns from forward or forAssignee resolvers fail closed as holding-resolver-failed', async () => {
+    const toOwnMb = derived('urn:g:to-own-nonarray', revokedB, B, MB, { assigneeKind: 'membership' });
+    const toC = derived('urn:g:to-c-legit', rootB, B, C, { assigneeKind: 'person' });
+    const badValues: unknown[] = [null, undefined, { items: [] }, 'error'];
+
+    for (const bad of badValues) {
+      const forwardBad: HoldingResolver = async () => bad as unknown as Holding[];
+      const reverseBad: HoldingResolver = Object.assign(
+        async () => bad as unknown as Holding[],
+        { forAssignee: async () => bad as unknown as Holding[] },
+      );
+      for (const holdings of [forwardBad, reverseBad]) {
+        const decision = await evaluator(stored([revokedB, toOwnMb]), holdings).evaluate(asActor(AGENT, [MB]));
+        expect(decision.allowed).toBe(false);
+        expect(decision.delegations[0]).toMatchObject({ holds: false, reason: 'holding-resolver-failed' });
+        expect(decision.unresolvedConditions).toEqual([{ grantId: toOwnMb.id, resolver: 'holdings' }]);
+
+        let nowTime = GRANTED;
+        const memRepo = new InMemoryPolicyRepository({ clock: () => nowTime, holdings });
+        await memRepo.put(base({ id: rootB.id }));
+        nowTime = '2026-08-02T00:00:00.000Z';
+        await expect(memRepo.put(toOwnMb)).rejects.toMatchObject({ code: 'delegation-invalid' });
+      }
+    }
+
+    // Positive control: genuine empty array still allows legitimate unrelated person delegation
+    const emptyReverse: HoldingResolver = Object.assign(async () => [], { forAssignee: async () => [] });
+    expect((await evaluator(stored([rootB, toC]), emptyReverse).evaluate(request(C))).allowed).toBe(true);
+  });
+
+  it('Re-review P2 #3: throwing holder getter inside forAssignee record never crashes evaluation', async () => {
+    const badRecord = {} as Holding;
+    Object.defineProperty(badRecord, 'holder', {
+      enumerable: true,
+      get() {
+        throw new Error('corrupt getter');
+      },
+    });
+    const rootMb = base({ id: 'urn:g:root-getter', assignee: MB, assigneeKind: 'membership' });
+    const child = derived('urn:g:child-getter', rootMb, B, C, { assigneeKind: 'person' });
+    const holdings: HoldingResolver = Object.assign(async () => [badRecord], {
+      forAssignee: async () => [badRecord],
+    });
+    const decision = await evaluator(stored([rootMb, child]), holdings).evaluate(request(C));
+    expect(decision.allowed).toBe(false);
+    expect(decision.delegations[0]).toMatchObject({ holds: false, reason: 'not-holder' });
+  });
+
+  it('Re-review P2 #5: legacy (assigneeKind: undefined) self-derived chains & revoked legacy membership roots deny self-derived', async () => {
+    // 5a: legacy self-copy to MB used as parent of g2 (C -> D after MB transfers B -> C)
+    const M = 'urn:membership:legacy-transfer';
+    const legacySelfMb = derived('urn:g:legacy-self-mb', rootB, B, M, {
+      assigneeKind: undefined,
+      provenance: { grantedBy: B, grantedAt: '2026-08-02T00:00:00.000Z' },
+    });
+    const g2 = derived('urn:g:from-legacy-self', legacySelfMb, C, D, {
+      assigneeKind: 'person',
+      provenance: { grantedBy: C, grantedAt: '2026-08-12T00:00:00.000Z' },
+      derivedFrom: { grantId: legacySelfMb.id, depth: 2 },
+    });
+    const transferRecords: Holding[] = [
+      { holder: B, kind: 'membership', held: M, interval: { from: '2026-07-01T00:00:00.000Z', until: REVOKED }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' },
+      { holder: C, kind: 'membership', held: M, interval: { from: REVOKED }, selfAssigned: false, issuedBy: OWNER, issuedAt: REVOKED },
+    ];
+    for (const [, holdings] of makeHoldingsVariants(transferRecords)) {
+      const dec = await evaluator(stored([rootB, legacySelfMb, g2]), holdings).evaluate(request(D));
+      expect(dec.allowed).toBe(false);
+      expect(dec.delegations[0]).toMatchObject({ holds: false, reason: 'self-derived' });
+
+      const restored = InMemoryPolicyRepository.fromSnapshot(
+        { policyVersion: 1, grants: [rootB, legacySelfMb].map(serializeGrant) },
+        { clock: () => '2026-08-12T00:00:00.000Z', holdings },
+      );
+      await expect(restored.put(g2)).rejects.toMatchObject({ code: 'delegation-invalid' });
+      const subjIds = (await subjectsForTarget(restored, { kind: 'project', projectId: PROJECT }, { holdings })).map((s) => s.grant.id);
+      expect(subjIds).not.toContain(legacySelfMb.id);
+    }
+
+    // 5b: revoked legacy root grant held via a membership denies AGENT presenting [MB, ROLE]
+    const revokedLegacyRootMb = base({
+      id: 'urn:g:legacy-root-mb',
+      assignee: MB,
+      assigneeKind: undefined,
+      revocation: { revokedBy: OWNER, revokedAt: REVOKED },
+    });
+    const childRole = derived('urn:g:legacy-mb-role', revokedLegacyRootMb, B, ROLE, { assigneeKind: 'role' });
+    const mbExpiredRecord: Holding[] = [
+      { holder: B, kind: 'membership', held: MB, interval: { from: '2026-07-01T00:00:00.000Z', until: REVOKED }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' },
+    ];
+    for (const [, holdings] of makeHoldingsVariants(mbExpiredRecord)) {
+      const dec = await evaluator(stored([revokedLegacyRootMb, childRole]), holdings).evaluate(asActor(AGENT, [MB, ROLE]));
+      expect(dec.allowed).toBe(false);
+      expect(dec.delegations[0]).toMatchObject({ holds: false, reason: 'self-derived' });
     }
   });
 });

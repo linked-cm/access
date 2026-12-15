@@ -49,8 +49,11 @@ export const MAX_DELEGATION_DEPTH = 256;
 export type HoldingResolver = ((query: { holder: string; assignee: string; kind?: AssigneeKind }) => Promise<Holding[]>) & {
   /**
    * Optional reverse lookup returning all holding records (across all holders, including ended ones)
-   * for `assignee`. When provided, `DelegationChecker` fetches each membership once instead of querying
-   * every upstream person in a chain, while staying exact across timestamps and multi-holder graphs.
+   * for `assignee`. When provided, `DelegationChecker` fetches each membership once (O(L + M) across
+   * a chain of length L and M presented memberships) while staying exact across timestamps and
+   * multi-holder graphs. Without `forAssignee`, forward-only resolvers incur O(L²) lookups on deep
+   * membership chains and O(M × L) lookups when checking many memberships, so hosts should implement
+   * `forAssignee` to preserve linear lookup cost.
    */
   forAssignee?: (query: { assignee: string; kind?: AssigneeKind }) => Promise<Holding[]>;
 };
@@ -314,7 +317,7 @@ function heldAt(holding: Holding, at: number): boolean {
 }
 
 export type HolderCheck =
-  | { holds: true; selfAssigned: boolean; legacy: boolean }
+  | { holds: true; selfAssigned: boolean; legacy: boolean; heldAsMembership?: boolean }
   | { holds: false; reason: DelegationFailure; legacy: boolean };
 
 /**
@@ -345,7 +348,12 @@ export function holderCheck(parent: AccessGrant, delegator: string, at: string, 
   });
   if (covering.length === 0) return { holds: false, reason: 'not-holder', legacy };
   // Self-assigned only when every record that covers the instant is: a properly issued one counts.
-  return { holds: true, selfAssigned: covering.every((holding) => holding.selfAssigned === true), legacy };
+  return {
+    holds: true,
+    selfAssigned: covering.every((holding) => holding.selfAssigned === true),
+    legacy,
+    ...(legacy && covering.some((holding) => holding.kind === 'membership') ? { heldAsMembership: true } : {}),
+  };
 }
 
 interface ChainState extends DelegationVerdict {
@@ -381,7 +389,7 @@ function membershipHeldBy(persons: readonly string[], membership: string, at: st
     if ('failure' in answer) return answer.failure;
     if (answer.records.some((holding) => {
       try {
-        return Boolean(holding) && typeof holding.selfAssigned === 'boolean' && holding.holder === person && holdingMatches(holding, membership, 'membership') && heldAt(holding, instant);
+        return Boolean(holding) && holding.holder === person && holdingMatches(holding, membership, 'membership') && heldAt(holding, instant);
       } catch { return false; }
     })) return true;
   }
@@ -460,11 +468,13 @@ function linkState(
   // membership one of them holds.
   const { upstream, persons, memberships } = upstreamOf(grant, parent, above);
   if (above.upstream.includes(grant.provenance.grantedBy) || upstream.includes(grant.assignee)) return broken('self-derived', above.selfAssigned, above.legacy);
-  if (grant.assigneeKind === 'membership') {
+  if (grant.assigneeKind === 'membership' || (grant.assigneeKind === undefined && holdings)) {
     let held = membershipHeldBy(persons, grant.assignee, at, holdings);
     if (held === false) held = membershipHeldBy(persons, grant.assignee, grant.provenance.grantedAt, holdings);
     if (held === true) return broken('self-derived', above.selfAssigned, above.legacy);
-    if (held !== false) return broken(held, above.selfAssigned, above.legacy);
+    if (held !== false && !(grant.assigneeKind === undefined && held === 'no-holding-resolver')) {
+      return broken(held, above.selfAssigned, above.legacy);
+    }
   }
   // Who held the parent when this grant was given? (A holding proves only that.)
   const holder = holderCheck(parent, grant.provenance.grantedBy, grant.provenance.grantedAt, holdings);
@@ -477,7 +487,10 @@ function linkState(
   if (typeof maxDepth !== 'number' || !Number.isInteger(maxDepth) || maxDepth < 1) return broken('chain', selfAssigned, legacy);
   const depthCap = Math.min(above.depthCap, maxDepth);
   if (!(depth <= depthCap)) return broken('chain', selfAssigned, legacy);
-  return { holds: true, selfAssigned, legacy, inherited: [...above.inherited, ...parent.conditions], upstream, upstreamPersons: persons, upstreamMemberships: memberships, depth, depthCap };
+  const upstreamMemberships = holder.heldAsMembership && !memberships.includes(parent.assignee)
+    ? [...memberships, parent.assignee]
+    : memberships;
+  return { holds: true, selfAssigned, legacy, inherited: [...above.inherited, ...parent.conditions], upstream, upstreamPersons: persons, upstreamMemberships, depth, depthCap };
 }
 
 /** Instants compare as times, never as strings (offsets differ); undefined stays undefined. */
@@ -551,7 +564,11 @@ export class DelegationChecker {
       const byAssignee = this.assigneeHoldings.get(`${kind}::${assignee}`);
       if (byAssignee) {
         if ('failure' in byAssignee) return byAssignee;
-        return { records: byAssignee.records.filter((h) => Boolean(h) && h.holder === holder) };
+        return {
+          records: byAssignee.records.filter((h) => {
+            try { return Boolean(h) && h.holder === holder; } catch { return false; }
+          }),
+        };
       }
     }
     return undefined;
@@ -564,7 +581,7 @@ export class DelegationChecker {
     if (this.assigneeHoldings.has(key)) return true;
     try {
       const records = await this.holdings.forAssignee({ assignee, kind });
-      this.assigneeHoldings.set(key, { records: Array.isArray(records) ? records : [] });
+      this.assigneeHoldings.set(key, Array.isArray(records) ? { records } : { failure: 'holding-resolver-failed' });
     } catch {
       this.assigneeHoldings.set(key, { failure: 'holding-resolver-failed' });
     }
@@ -590,7 +607,8 @@ export class DelegationChecker {
     const beyond = this.memo.get(chain[chain.length - 1]!.id)?.upstreamPersons ?? [];
     for (let index = 0; index < chain.length; index += 1) {
       const link = chain[index]!;
-      if (!link.derivedFrom || link.assigneeKind !== 'membership') continue;
+      if (!link.derivedFrom) continue;
+      if (link.assigneeKind !== 'membership' && !(link.assigneeKind === undefined && this.holdings)) continue;
       if (await this.loadAssigneeHoldings(link.assignee, 'membership')) continue;
       const persons = new Set<string>(beyond);
       for (let above = index; above < chain.length; above += 1) {
@@ -612,7 +630,7 @@ export class DelegationChecker {
     }
     try {
       const records = await this.holdings({ holder, assignee, kind });
-      this.holdingAnswers.set(key, { records: Array.isArray(records) ? records : [] });
+      this.holdingAnswers.set(key, Array.isArray(records) ? { records } : { failure: 'holding-resolver-failed' });
     } catch {
       this.holdingAnswers.set(key, { failure: 'holding-resolver-failed' });
     }
@@ -680,7 +698,7 @@ export class DelegationChecker {
     }
     try {
       const records = await this.holdings({ holder: delegator, assignee: parent.assignee, kind: parent.assigneeKind });
-      this.holdingAnswers.set(key, { records: Array.isArray(records) ? records : [] });
+      this.holdingAnswers.set(key, Array.isArray(records) ? { records } : { failure: 'holding-resolver-failed' });
     } catch {
       this.holdingAnswers.set(key, { failure: 'holding-resolver-failed' });
     }
