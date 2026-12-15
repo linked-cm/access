@@ -642,7 +642,27 @@ export class DelegationChecker {
       // When no holding resolver is configured, unrelated memberships alongside a grant that needed no
       // holdings cannot be checked for impersonation and should not break valid delegations.
       if (!this.holdings && !(assigneeKind === undefined && membership === assignee)) continue;
-      if (!this.membershipHolder.has(membership)) for (const person of persons) await this.loadHolding(person, membership, 'membership');
+      if (!this.membershipHolder.has(membership)) {
+        // Check the acting principal first: since a membership has one holder and `actorWebId` is not
+        // in `persons`, proving the actor holds it rules out every upstream person in O(1) calls.
+        await this.loadHolding(actorWebId, membership, 'membership');
+        const actorHolds = membershipHeldBy([actorWebId], membership, this.at, this.holdingLookup);
+        if (actorHolds === 'no-holding-resolver' || actorHolds === 'holding-resolver-failed') return actorHolds;
+        if (actorHolds === true) {
+          this.membershipHolder.set(membership, actorWebId);
+          continue;
+        }
+        for (const person of persons) {
+          await this.loadHolding(person, membership, 'membership');
+          const held = membershipHeldBy([person], membership, this.at, this.holdingLookup);
+          if (held === true) {
+            this.membershipHolder.set(membership, person);
+            return true;
+          }
+          if (held !== false) return held;
+        }
+        continue;
+      }
       const held = membershipHeldBy(persons, membership, this.at, this.holdingLookup);
       if (held !== false) return held;
     }

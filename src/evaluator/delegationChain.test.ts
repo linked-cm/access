@@ -360,6 +360,16 @@ describe('cost', () => {
     repository.grantById = async (grantId: string) => { reads += 1; return grantById(grantId); };
     const holdings: HoldingResolver = async ({ holder: who, assignee }) => {
       holdingCalls += 1;
+      if (assignee === 'urn:membership:upstream-p0-extra') {
+        return who === person(0)
+          ? [{ holder: who, kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' } as Holding]
+          : [];
+      }
+      if (assignee.startsWith('urn:membership:unrelated-')) {
+        return who === person(LENGTH - 1)
+          ? [{ holder: who, kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' } as Holding]
+          : [];
+      }
       const level = Number(assignee.slice('urn:membership:m'.length));
       return who === person(level)
         ? [{ holder: who, kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' } as Holding]
@@ -377,6 +387,40 @@ describe('cost', () => {
     expect(decision.matchedGrantIds).toEqual([id(`l${last}`)]);
     expect(reads()).toBeLessThanOrEqual(LENGTH);
     expect(holdingCalls()).toBeLessThanOrEqual(2 * LENGTH);
+  });
+
+  it(`one evaluation at the end of a ${LENGTH}-link chain with 50 unrelated memberships asks for holdings linearly`, async () => {
+    const { repository, holdings, reads, holdingCalls } = counted();
+    const last = LENGTH - 1;
+    const unrelated = Array.from({ length: 50 }, (_, i) => ({
+      id: `urn:membership:unrelated-${i}`,
+      role: 'member' as const,
+      scope: { kind: 'project' as const, projectId: PROJECT },
+    }));
+    const asLast = [{ id: membership(last), role: 'member' as const, scope: { kind: 'project' as const, projectId: PROJECT } }];
+    const decision = await new AccessEvaluator(repository, {}, () => NOW, { holdings }).evaluate(readRequest(`p${last}`, [...asLast, ...unrelated]));
+    expect(decision.allowed).toBe(true);
+    expect(decision.matchedGrantIds).toEqual([id(`l${last}`)]);
+    expect(reads()).toBeLessThanOrEqual(LENGTH);
+    expect(holdingCalls()).toBeLessThanOrEqual(2 * LENGTH + 50);
+  });
+
+  it(`${LENGTH}-link chain with 50 unrelated memberships plus an upstream membership still denies self-derived`, async () => {
+    const { repository, holdings } = counted();
+    const last = LENGTH - 1;
+    const unrelated = Array.from({ length: 50 }, (_, i) => ({
+      id: `urn:membership:unrelated-${i}`,
+      role: 'member' as const,
+      scope: { kind: 'project' as const, projectId: PROJECT },
+    }));
+    const presented = [
+      { id: membership(last), role: 'member' as const, scope: { kind: 'project' as const, projectId: PROJECT } },
+      { id: 'urn:membership:upstream-p0-extra', role: 'member' as const, scope: { kind: 'project' as const, projectId: PROJECT } },
+      ...unrelated,
+    ];
+    const decision = await new AccessEvaluator(repository, {}, () => NOW, { holdings }).evaluate(readRequest(`p${last}`, presented));
+    expect(decision.allowed).toBe(false);
+    expect(decision.delegations.find((d) => d.grantId === id(`l${last}`))).toMatchObject({ holds: false, reason: 'self-derived' });
   });
 
   it(`one subjectsForTarget call over a ${LENGTH}-link chain lists all ${LENGTH}, reads each grant once and asks for holdings linearly`, async () => {
