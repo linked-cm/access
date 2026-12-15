@@ -358,23 +358,39 @@ describe('cost', () => {
     let holdingCalls = 0;
     const grantById = repository.grantById.bind(repository);
     repository.grantById = async (grantId: string) => { reads += 1; return grantById(grantId); };
-    const holdings: HoldingResolver = async ({ holder: who, assignee }) => {
-      holdingCalls += 1;
+    const recordsForAssignee = (assignee: string): Holding[] => {
       if (assignee === 'urn:membership:upstream-p0-extra') {
-        return who === person(0)
-          ? [{ holder: who, kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' } as Holding]
-          : [];
+        return [{ holder: person(0), kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' }];
       }
       if (assignee.startsWith('urn:membership:unrelated-')) {
-        return who === person(LENGTH - 1)
-          ? [{ holder: who, kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' } as Holding]
-          : [];
+        return [{ holder: person(LENGTH - 1), kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' }];
       }
+      if (assignee.startsWith('urn:group:legit-')) {
+        return [{ holder: person(LENGTH - 1), kind: 'group', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' }];
+      }
+      if (assignee.startsWith('urn:membership:expired-')) {
+        return [{ holder: person(LENGTH - 1), kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z', until: '2026-08-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' }];
+      }
+      if (assignee.startsWith('urn:membership:spoofed-')) {
+        return [];
+      }
+      if (!assignee.startsWith('urn:membership:m')) return [];
       const level = Number(assignee.slice('urn:membership:m'.length));
-      return who === person(level)
-        ? [{ holder: who, kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' } as Holding]
-        : [];
+      if (!Number.isInteger(level) || level < 0 || level >= LENGTH) return [];
+      return [{ holder: person(level), kind: 'membership', held: assignee, interval: { from: '2026-07-01T00:00:00.000Z' }, selfAssigned: false, issuedBy: OWNER, issuedAt: '2026-07-01T00:00:00.000Z' }];
     };
+    const holdings: HoldingResolver = Object.assign(
+      async ({ holder: who, assignee }: { holder: string; assignee: string }) => {
+        holdingCalls += 1;
+        return recordsForAssignee(assignee).filter((record) => record.holder === who);
+      },
+      {
+        forAssignee: async ({ assignee }: { assignee: string }) => {
+          holdingCalls += 1;
+          return recordsForAssignee(assignee);
+        },
+      },
+    );
     return { repository, holdings, reads: () => reads, holdingCalls: () => holdingCalls };
   }
 
@@ -421,6 +437,22 @@ describe('cost', () => {
     const decision = await new AccessEvaluator(repository, {}, () => NOW, { holdings }).evaluate(readRequest(`p${last}`, presented));
     expect(decision.allowed).toBe(false);
     expect(decision.delegations.find((d) => d.grantId === id(`l${last}`))).toMatchObject({ holds: false, reason: 'self-derived' });
+  });
+
+  it(`one evaluation at the end of a ${LENGTH}-link chain with 50 groups, expired, or spoofed IDs stays linear via forAssignee`, async () => {
+    const last = LENGTH - 1;
+    for (const prefix of ['urn:group:legit-', 'urn:membership:expired-', 'urn:membership:spoofed-']) {
+      const { repository, holdings, holdingCalls } = counted();
+      const extra = Array.from({ length: 50 }, (_, i) => ({
+        id: `${prefix}${i}`,
+        role: 'member' as const,
+        scope: { kind: 'project' as const, projectId: PROJECT },
+      }));
+      const asLast = [{ id: membership(last), role: 'member' as const, scope: { kind: 'project' as const, projectId: PROJECT } }];
+      const decision = await new AccessEvaluator(repository, {}, () => NOW, { holdings }).evaluate(readRequest(`p${last}`, [...asLast, ...extra]));
+      expect(decision.allowed).toBe(true);
+      expect(holdingCalls()).toBeLessThanOrEqual(2 * LENGTH + 50);
+    }
   });
 
   it(`one subjectsForTarget call over a ${LENGTH}-link chain lists all ${LENGTH}, reads each grant once and asks for holdings linearly`, async () => {

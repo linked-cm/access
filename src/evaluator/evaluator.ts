@@ -46,7 +46,14 @@ export const MAX_DELEGATION_DEPTH = 256;
  * fine — the evaluator keeps only records that match the parent's `assigneeKind`. Throw = the holder
  * check is unresolved, and the delegation fails closed.
  */
-export type HoldingResolver = (query: { holder: string; assignee: string; kind?: AssigneeKind }) => Promise<Holding[]>;
+export type HoldingResolver = ((query: { holder: string; assignee: string; kind?: AssigneeKind }) => Promise<Holding[]>) & {
+  /**
+   * Optional reverse lookup returning all holding records (across all holders, including ended ones)
+   * for `assignee`. When provided, `DelegationChecker` fetches each membership once instead of querying
+   * every upstream person in a chain, while staying exact across timestamps and multi-holder graphs.
+   */
+  forAssignee?: (query: { assignee: string; kind?: AssigneeKind }) => Promise<Holding[]>;
+};
 
 /**
  * A clock answered something that is not an ISO instant with `Z` or an offset. This is a
@@ -152,7 +159,7 @@ export class AccessEvaluator implements AuthorizationEvaluationService {
       // never for anyone who already held a link above it (see `DelegationChecker.isUpstream`).
       let delegation: DelegationVerdict = checked;
       if (grant.derivedFrom && checked.holds) {
-        const upstream = await delegations.isUpstream(checked, request.context.actorWebId, membershipIds, grant.assignee, grant.assigneeKind);
+        const upstream = await delegations.isUpstream(checked, request.context.actorWebId, membershipIds, grant.assignee, grant.assigneeKind, grant.provenance.grantedAt);
         if (upstream !== false) delegation = { ...checked, holds: false, reason: upstream === true ? 'self-derived' : upstream };
       }
       if (grant.derivedFrom) {
@@ -373,7 +380,9 @@ function membershipHeldBy(persons: readonly string[], membership: string, at: st
     const answer = holdings?.(person, membership, 'membership') ?? { failure: 'no-holding-resolver' as const };
     if ('failure' in answer) return answer.failure;
     if (answer.records.some((holding) => {
-      try { return Boolean(holding) && holding.holder === person && holdingMatches(holding, membership, 'membership') && heldAt(holding, instant); } catch { return false; }
+      try {
+        return Boolean(holding) && typeof holding.selfAssigned === 'boolean' && holding.holder === person && holdingMatches(holding, membership, 'membership') && heldAt(holding, instant);
+      } catch { return false; }
     })) return true;
   }
   return false;
@@ -517,6 +526,7 @@ export class DelegationChecker {
   private readonly loaded = new Map<string, AccessGrant | undefined>();
   private readonly memo = new Map<string, ChainState>();
   private readonly holdingAnswers = new Map<string, HoldingAnswer>();
+  private readonly assigneeHoldings = new Map<string, HoldingAnswer>();
 
   constructor(
     private readonly repository: Pick<PolicyRepository, 'grantById'>,
@@ -524,41 +534,42 @@ export class DelegationChecker {
     known: Iterable<AccessGrant> = [],
     private readonly holdings?: HoldingResolver,
   ) {
-    for (const grant of known) {
-      this.loaded.set(grant.id, grant);
-      if (grant.derivedFrom && !this.childOf.has(grant.derivedFrom.grantId)) this.childOf.set(grant.derivedFrom.grantId, grant);
-    }
-  }
-
-  /** A known grant derived from each grant: its `grantedBy` is a candidate holder of the parent. */
-  private readonly childOf = new Map<string, AccessGrant>();
-
-  /** Prove who holds `link`'s membership through a grant derived from it, when one is known (one lookup). */
-  private async proveMembershipHolder(link: AccessGrant): Promise<void> {
-    const child = this.childOf.get(link.id);
-    if (!child || this.membershipHolder.has(link.assignee)) return;
-    await this.loadHoldings(link, child.provenance.grantedBy);
-    if (holderCheck(link, child.provenance.grantedBy, child.provenance.grantedAt, this.holdingLookup).holds) {
-      this.membershipHolder.set(link.assignee, child.provenance.grantedBy);
-    }
+    for (const grant of known) this.loaded.set(grant.id, grant);
   }
 
   /** The grant as this checker has read it (after `load`). */
   lookup = (grantId: string): AccessGrant | undefined => this.loaded.get(grantId);
 
-  /** Who is proven to hold a membership (a holder check passed for them): a membership has one holder. */
-  private readonly membershipHolder = new Map<string, string>();
-
   /**
-   * The holdings this checker has fetched (after `load`). For a membership whose holder a holder check
-   * already proved, anyone else holds nothing (a membership has one holder): no lookup is needed.
+   * The holdings this checker has fetched (after `load`). Checks per-(holder, assignee, kind) answers
+   * first, then any full-assignee reverse lookup cached via `forAssignee` (filtered strictly to `holder`).
    */
   holdingLookup: HoldingLookup = (holder, assignee, kind) => {
-    const answer = this.holdingAnswers.get(holdingKey(holder, assignee, kind));
-    if (answer || kind !== 'membership') return answer;
-    const known = this.membershipHolder.get(assignee);
-    return known !== undefined && known !== holder ? { records: [] } : undefined;
+    const exact = this.holdingAnswers.get(holdingKey(holder, assignee, kind));
+    if (exact) return exact;
+    if (kind !== undefined) {
+      const byAssignee = this.assigneeHoldings.get(`${kind}::${assignee}`);
+      if (byAssignee) {
+        if ('failure' in byAssignee) return byAssignee;
+        return { records: byAssignee.records.filter((h) => Boolean(h) && h.holder === holder) };
+      }
+    }
+    return undefined;
   };
+
+  /** Fetch every holding record of `assignee` once when `holdings.forAssignee` is available. */
+  private async loadAssigneeHoldings(assignee: string, kind: AssigneeKind): Promise<boolean> {
+    if (!this.holdings?.forAssignee) return false;
+    const key = `${kind}::${assignee}`;
+    if (this.assigneeHoldings.has(key)) return true;
+    try {
+      const records = await this.holdings.forAssignee({ assignee, kind });
+      this.assigneeHoldings.set(key, { records: Array.isArray(records) ? records : [] });
+    } catch {
+      this.assigneeHoldings.set(key, { failure: 'holding-resolver-failed' });
+    }
+    return true;
+  }
 
   /** Read `grant`'s ancestors, and the holdings each link needs (each at most once). */
   async load(grant: AccessGrant): Promise<void> {
@@ -570,9 +581,6 @@ export class DelegationChecker {
       const parent = this.loaded.get(parentId);
       if (!parent) break;
       await this.loadHoldings(parent, current.provenance.grantedBy);
-      if (parent.assigneeKind === 'membership' && holderCheck(parent, current.provenance.grantedBy, current.provenance.grantedAt, this.holdingLookup).holds) {
-        this.membershipHolder.set(parent.assignee, current.provenance.grantedBy);
-      }
       chain.push(parent);
       if (this.memo.has(parentId) || (parent.derivedFrom?.depth ?? 0) !== current.derivedFrom.depth - 1) break;
       current = parent;
@@ -582,10 +590,8 @@ export class DelegationChecker {
     const beyond = this.memo.get(chain[chain.length - 1]!.id)?.upstreamPersons ?? [];
     for (let index = 0; index < chain.length; index += 1) {
       const link = chain[index]!;
-      // Its holder already proven (someone below derived from it): the lookup answers without a call.
       if (!link.derivedFrom || link.assigneeKind !== 'membership') continue;
-      await this.proveMembershipHolder(link);
-      if (this.membershipHolder.has(link.assignee)) continue;
+      if (await this.loadAssigneeHoldings(link.assignee, 'membership')) continue;
       const persons = new Set<string>(beyond);
       for (let above = index; above < chain.length; above += 1) {
         const upper = chain[above]!;
@@ -627,13 +633,14 @@ export class DelegationChecker {
     membershipIds: readonly string[],
     assignee?: string,
     assigneeKind?: AssigneeKind,
+    grantedAt?: string,
   ): Promise<boolean | 'no-holding-resolver' | 'holding-resolver-failed'> {
     // Only people and memberships identify the actor. A group or role above is shared with others:
     // presenting it says nothing about who the actor is.
     const persons = verdict.upstreamPersons ?? [];
     const memberships = new Set(verdict.upstreamMemberships ?? []);
     if (persons.includes(actorWebId) || membershipIds.some((id) => memberships.has(id))) return true;
-    if (assignee === actorWebId) return false;
+    if (assignee === actorWebId || persons.length === 0) return false;
     for (const membership of membershipIds) {
       // A typed grant's own assignee was either already checked as a membership along its chain
       // (`assigneeKind === 'membership'`) or is a shared group/role/post (`assigneeKind !== undefined`).
@@ -642,29 +649,19 @@ export class DelegationChecker {
       // When no holding resolver is configured, unrelated memberships alongside a grant that needed no
       // holdings cannot be checked for impersonation and should not break valid delegations.
       if (!this.holdings && !(assigneeKind === undefined && membership === assignee)) continue;
-      if (!this.membershipHolder.has(membership)) {
-        // Check the acting principal first: since a membership has one holder and `actorWebId` is not
-        // in `persons`, proving the actor holds it rules out every upstream person in O(1) calls.
-        await this.loadHolding(actorWebId, membership, 'membership');
-        const actorHolds = membershipHeldBy([actorWebId], membership, this.at, this.holdingLookup);
-        if (actorHolds === 'no-holding-resolver' || actorHolds === 'holding-resolver-failed') return actorHolds;
-        if (actorHolds === true) {
-          this.membershipHolder.set(membership, actorWebId);
-          continue;
-        }
-        for (const person of persons) {
-          await this.loadHolding(person, membership, 'membership');
-          const held = membershipHeldBy([person], membership, this.at, this.holdingLookup);
-          if (held === true) {
-            this.membershipHolder.set(membership, person);
-            return true;
-          }
-          if (held !== false) return held;
-        }
+      const checkLegacyGrantedAt = assigneeKind === undefined && membership === assignee && Boolean(grantedAt);
+      if (await this.loadAssigneeHoldings(membership, 'membership')) {
+        let held = membershipHeldBy(persons, membership, this.at, this.holdingLookup);
+        if (held === false && checkLegacyGrantedAt) held = membershipHeldBy(persons, membership, grantedAt!, this.holdingLookup);
+        if (held !== false) return held;
         continue;
       }
-      const held = membershipHeldBy(persons, membership, this.at, this.holdingLookup);
-      if (held !== false) return held;
+      for (const person of persons) {
+        await this.loadHolding(person, membership, 'membership');
+        let held = membershipHeldBy([person], membership, this.at, this.holdingLookup);
+        if (held === false && checkLegacyGrantedAt) held = membershipHeldBy([person], membership, grantedAt!, this.holdingLookup);
+        if (held !== false) return held;
+      }
     }
     return false;
   }
@@ -676,6 +673,9 @@ export class DelegationChecker {
     if (this.holdingAnswers.has(key)) return;
     if (!this.holdings) {
       this.holdingAnswers.set(key, { failure: 'no-holding-resolver' });
+      return;
+    }
+    if (parent.assigneeKind === 'membership' && (await this.loadAssigneeHoldings(parent.assignee, 'membership'))) {
       return;
     }
     try {
